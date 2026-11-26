@@ -118,15 +118,16 @@ keep a coherent single theme. Optional tag keys look like: {', '.join(tag_exampl
 Furniture categories that exist: {', '.join(categories)}."""
 
 
-def call_agy(prompt, *, model=MODEL, timeout=420, workdir=None, name='prompt'):
+def call_agy(prompt, *, model=MODEL, timeout=420, workdir=None, name='prompt', read_dirs=()):
     exe = shutil.which('agy')
     if exe is None: raise RuntimeError('agy CLI not found')
-    extra = []
+    directories = [Path(path).resolve() for path in read_dirs]
     if len(prompt) > 6000:  # Windows command line limit (WinError 206): hand the prompt over as a file
         if workdir is None: raise ValueError('long prompt needs a workdir')
         f = Path(workdir) / f'{name}.txt'; f.write_text(prompt, encoding='utf-8')
         prompt = f'Read the file {f.resolve()} with your file-read tool (do not run shell commands) and follow its instructions exactly. Reply with ONLY what it asks for.'
-        extra = ['--add-dir', str(Path(workdir).resolve())]
+        directories.append(Path(workdir).resolve())
+    extra = [arg for directory in dict.fromkeys(directories) for arg in ('--add-dir', str(directory))]
     r = subprocess.run([exe, '-p', prompt, *extra, '--model', model, '--output-format', 'json', '--print-timeout', f'{timeout - 30}s'],
                        capture_output=True, text=True, encoding='utf-8', timeout=timeout)
     return r.stdout, r.stderr

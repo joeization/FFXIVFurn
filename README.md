@@ -87,6 +87,21 @@ Once data is ready, configure a session and seed using the [MCP guide](docs/mcp.
 - OpenGL 3.3 is required; there is no CPU fallback. Glass is an approximate translucent pane and emission is per material slot; water/particles, reflections and game shadows are not rendered (use ReMakePlace for lighting); finishes are not guaranteed complete for every house type. Export success is not app-import acceptance.
 - Parsed meshes and material instances are memoised per server process (keyed by file size/mtime), so only the first render of a session pays the decode cost.
 
+### Model-judged design refinement
+
+Run refinement on a ground-floor design directory produced by `scripts/design_room.py`. Use a new output directory for the first run.
+
+```bash
+.venv/Scripts/python.exe scripts/refine_design.py \
+  --design-dir outputs/designs/study --out outputs/designs/study-refined
+```
+
+The reviewer opens unmirrored renders, gives a qualitative verdict and can move, rotate, reposition or remove existing items. Each new round shows the current and previous renders and the preceding edit results. The default is three review rounds, adjustable with `--rounds`. Use `--no-remove` to keep every item. Edits are checked against modeled floor boundaries, stair bodies and wall mounts. Furniture can overlap, and the reviewer judges the effect from the images. When the plan includes a zone composition self-check, the prompt includes its intended focal points, circulation and open space for comparison with the renders.
+
+For a reviewer outside agy, add `--external outputs/designs/study-exchange`. The script writes `round-N-request.txt` there and exits with status 2 while waiting. Open the listed current and previous images, save the review as `round-N-reply.json` next to the request, and rerun the same command with the same output and exchange directories. Keep earlier replies for replay.
+
+`refine-report.json` records verdicts, edit results, physical facts and hard violations. If the last allowed review round applies edits, the script exports and renders the result in `final-review/` and marks the final layout as unreviewed.
+
 ## Example
 
 ### Small-house interior

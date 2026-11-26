@@ -1,4 +1,4 @@
-"""Run one full design (plan -> rerank -> placement -> render -> visual critique round) with a chosen agy model and measure the quota it consumed.
+"""Run planning, furniture selection, placement, and render review with an agy model. Report quota and token usage.
 
   python scripts/run_design_with_quota.py --model gemini-4-argon-medium --request "..." --name argon-tea-room
 Quota = agy `/usage` buckets before vs after (fractions of each bucket), plus the token counts reported by every model call (raw replies are summed).
@@ -37,7 +37,7 @@ def run(cmd):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__); ap.add_argument('--model', required=True); ap.add_argument('--request', required=True); ap.add_argument('--name', required=True)
-    ap.add_argument('--house-size', default='Medium'); ap.add_argument('--max-items', type=int, default=None, help='default: no extra limit beyond the game cap'); ap.add_argument('--no-visual', action='store_true', help='skip the model review rounds'); ap.add_argument('--rounds', type=int, default=3)
+    ap.add_argument('--house-size', default='Medium'); ap.add_argument('--max-items', type=int, default=None, help='default: no extra limit beyond the game cap'); ap.add_argument('--no-visual', action='store_true', help='skip the model review rounds'); ap.add_argument('--rounds', type=int, default=3, help='maximum render review rounds (default: %(default)s)')
     a = ap.parse_args()
     design, refined = ROOT / 'outputs/designs' / a.name, ROOT / 'outputs/designs' / (a.name + '-refined')
     if design.exists() or refined.exists(): raise SystemExit('output dirs exist; choose a new --name')

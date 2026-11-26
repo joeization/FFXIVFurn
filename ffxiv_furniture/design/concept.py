@@ -65,7 +65,9 @@ Placement is YOURS to direct. Each item may also carry optional placement intent
   "group": vignette name, "relation": see above, "gap_m": metres to the anchor (default 0.08)
   "allow_overlap": true when pieces may overlap each other or other furniture (FFXIV allows overlapping and layering; use it for screens in front of walls, plants tucked into shelves, lights inside furniture, stacked decor).
 Vary orientation on purpose: a row of screens all facing the same way looks mechanical; alternate, angle or stagger them when the design wants rhythm.
-Reply with ONLY JSON: {{"items":[{{"role":one of {list(ROLES)},"query":str,"count":int>=1,"tags":[optional tag keys],"arrangement":optional,"wall":optional,"group":optional,"relation":optional,"gap_m":optional,"facing":optional,"spacing_m":optional,"allow_overlap":optional,"why":str}}]}}
+After selecting the items, check the zone's composition. Describe what anchors the view and where it is seen from, how people enter and move through the zone, and which areas you deliberately leave open. Record concrete planning observations for the render reviewer.
+Reply with ONLY JSON: {{"items":[{{"role":one of {list(ROLES)},"query":str,"count":int>=1,"tags":[optional tag keys],"arrangement":optional,"wall":optional,"group":optional,"relation":optional,"gap_m":optional,"facing":optional,"spacing_m":optional,"allow_overlap":optional,"why":str}}],
+ "composition_self_check":{{"focal_point":str,"circulation":str,"negative_space":str}}}}
 Optional tag keys look like: {', '.join(tag_examples)}."""
 
 
@@ -121,11 +123,21 @@ def request_hierarchical_plan(request, out_dir, *, facts, categories, tag_exampl
             for it in obj['items']:
                 if isinstance(it, dict): it['query'] = clean_query(it.get('query'), z['name'])
             probe = {'title': 't', 'theme': 't', 'used_floors': ['ground'], 'fixtures': concept['fixtures'], 'zones': [{'name': z['name'], 'area_fraction': 1, 'items': obj['items']}]}
-            validate_plan(probe, vocab_keys=vocab_keys, max_items=budget); return obj['items']
+            validate_plan(probe, vocab_keys=vocab_keys, max_items=budget)
+            observations = obj.get('composition_self_check')
+            if not isinstance(observations, dict):
+                observations = {}
+            observations = {key: value.strip() for key in ('focal_point', 'circulation', 'negative_space')
+                            if isinstance(value := observations.get(key), str) and value.strip()}
+            return obj['items'], observations
         return _call(p, out_dir, f'zone{i:02d}', model, check)
-    with ThreadPoolExecutor(workers) as ex: items = list(ex.map(detail, list(enumerate(concept['zones']))))
-    zones = [{'name': z['name'], 'purpose': z.get('purpose', ''), 'character': z.get('character', ''), 'area_fraction': z['area_fraction'] / total, **({'region': z['region']} if z.get('region') else {}), 'items': its} for z, its in zip(concept['zones'], items)]   # model gives relative shares; validate_plan wants 0..1
-    plan = {'title': concept.get('title', ''), 'theme': concept.get('theme', ''), 'used_floors': ['ground'], 'fixtures': concept['fixtures'], 'zones': zones, 'concept': {k: v for k, v in concept.items() if k not in ('zones', 'fixtures')}}
+    with ThreadPoolExecutor(workers) as ex:
+        details = list(ex.map(detail, enumerate(concept['zones'])))
+    zones = [{'name': z['name'], 'purpose': z.get('purpose', ''), 'character': z.get('character', ''), 'area_fraction': z['area_fraction'] / total, **({'region': z['region']} if z.get('region') else {}), 'items': items} for z, (items, _) in zip(concept['zones'], details)]
+    direction = {k: v for k, v in concept.items() if k not in ('zones', 'fixtures')}
+    direction['zone_composition'] = {z['name'].strip()[:80]: observations
+                                     for z, (_, observations) in zip(concept['zones'], details)}
+    plan = {'title': concept.get('title', ''), 'theme': concept.get('theme', ''), 'used_floors': ['ground'], 'fixtures': concept['fixtures'], 'zones': zones, 'concept': direction}
     plan = validate_plan(plan, vocab_keys=vocab_keys, max_items=cap); plan['model'] = model
     if SANITIZED: plan['sanitized_queries'] = list(SANITIZED); (out_dir / 'sanitized-queries.json').write_text(json.dumps(SANITIZED, ensure_ascii=False, indent=1), encoding='utf-8')
     return plan

@@ -25,6 +25,7 @@ exploration_policy = load_script('finish_exploration')
 finalization = load_script('finalize_and_classify')
 review_export = load_script('export_tag_review')
 review_harness = load_script('review_deco')
+refine_script = load_script('refine_design')
 
 
 try:
@@ -79,10 +80,10 @@ class RefineOrientationTests(unittest.TestCase):
 
 
 class RefinementPhysicsTests(unittest.TestCase):
-    def test_check_flags_overlap_outside_and_keepout(self):
+    def test_check_flags_outside_and_keepout_and_allows_overlap(self):
         scene, objs = build_refine_scene(); self.assertEqual(R.check(scene, objs), [])
         a, b = objs[1], objs[2]; b.pivot = a.pivot
-        self.assertFalse(any('overlaps' in v for v in R.check(scene, objs)))      # overlap is legal in FFXIV: scored softly, never a hard violation
+        self.assertEqual(R.check(scene, objs), [])
         scene, objs = build_refine_scene(); objs[1].pivot = (-5, -5); self.assertTrue(any('outside' in v for v in R.check(scene, objs)))
         scene, objs = build_refine_scene(); objs[1].pivot = (10.5, 6.0); self.assertTrue(any('stair' in v for v in R.check(scene, objs)))
 
@@ -90,12 +91,27 @@ class RefinementPhysicsTests(unittest.TestCase):
         scene, objs = build_refine_scene(); seat = next(o for o in objs if o.role == 'seating')
         self.assertNotIn('total', R.measure(scene, objs)); self.assertFalse(hasattr(R, 'optimise')); self.assertFalse(hasattr(R, 'score'))
         r = R.try_op(scene, objs, {'op': 'rotate', 'instance': seat.i, 'yaw_delta': 180}); self.assertTrue(r['accepted'])          # a "worse" facing is the model's call
-        r = R.try_op(scene, objs, {'op': 'move', 'instance': seat.i, 'dx': 7, 'dy': 0}); self.assertFalse(r['accepted']); self.assertIn('exceeds', r['reason'])
         before = (seat.pivot, seat.yaw)
         r = R.try_op(scene, objs, {'op': 'place', 'instance': seat.i, 'x': 10.5, 'y': 6.0}); self.assertFalse(r['accepted']); self.assertIn('stair', r['reason'])   # physics still refuses
         self.assertEqual((seat.pivot, seat.yaw), before, 'refused ops must be fully undone')
         r = R.try_op(scene, objs, {'op': 'place', 'instance': seat.i, 'x': 3.0, 'y': 2.0, 'yaw': 45}); self.assertTrue(r['accepted'])
         c = seat.poly.centroid; self.assertAlmostEqual(c.x, 3.0, places=3); self.assertAlmostEqual(c.y, 2.0, places=3); self.assertAlmostEqual(seat.yaw, 45.0)
+        r = R.try_op(scene, objs, {'op': 'move', 'instance': seat.i, 'dx': 7, 'dy': 0})
+        self.assertTrue(r['accepted'])
+        r = R.try_op(scene, objs, {'op': 'place', 'instance': seat.i, 'x': 10**310, 'y': 2})
+        self.assertFalse(r['accepted'])
+
+    def test_removing_a_support_can_leave_an_elevated_prop(self):
+        scene, objs = build_refine_scene()
+        table = objs[0]
+        item = P.make_item({'item_id': 4, 'role': 'decor', 'zone': 'z0'},
+                           refine_geometry('Vase', 0.2, 0.2, 0.3, 'Furniture/Table'), len(objs))
+        prop = R.Obj(len(objs), {'location_m': [*table.pivot, 0.7], 'yaw_degrees': 0,
+                                'role': 'decor', 'layer': 'top'}, item)
+        objs.append(prop)
+        self.assertTrue(R.try_op(scene, objs, {'op': 'remove', 'instance': table.i})['accepted'])
+        self.assertEqual(R.check(scene, objs), [])
+        self.assertEqual(prop.z, 0.7)
 
     def test_removal_is_allowed_by_default_in_the_review_loop(self):
         import inspect
@@ -155,11 +171,29 @@ class CritiqueLoopTests(unittest.TestCase):
         for actual, expected in zip(rotated['rotation'], [math.sqrt(0.125)] * 2 + [math.sqrt(0.375)] * 2):
             self.assertAlmostEqual(actual, expected)
 
-    def run_loop(self, replies, rounds=3, allow_remove=True):
-        scene, objs, src = build_review_scene(); prompts = []; it = iter(replies)
-        def agy(prompt, **kw): prompts.append(prompt); return json.dumps(next(it)), ''
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(V, 'call_agy', agy), mock.patch.object(V, 'render_round', lambda lp, out, objs, root, state=None: [('TOP', 'top.png')]):
-            hist, stop = V.critique_loop(scene, objs, tmp, tmp, src, 100, False, {'house_size': 'Medium'}, root=Path(tmp), request='tea room', rounds=rounds, allow_remove=allow_remove)
+    @staticmethod
+    def fake_render(layout_path, out, objs, *, root, state=None):
+        images = []
+        for view in ('top', 'entry', 'zone'):
+            file = out / f'{view}.jpg'
+            file.touch()
+            images.append((view, str(file)))
+        return images
+
+    def run_loop(self, replies, rounds=None, allow_remove=True):
+        scene, objs, src = build_review_scene()
+        options = {} if rounds is None else {'rounds': rounds}
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(V, 'call_agy', side_effect=[(json.dumps(reply), '') for reply in replies]) as reviewer,
+              mock.patch.object(V, 'render_round', side_effect=self.fake_render) as renderer):
+            tmp = Path(tmp)
+            plan = {'concept': {'zone_composition': {'z0': {'focal_point': 'The tall shelf'}}}}
+            (tmp / 'plan.json').write_text(json.dumps(plan), encoding='utf-8')
+            hist, stop = V.critique_loop(scene, objs, tmp, tmp, src, 100, False, {'house_size': 'Medium'},
+                                         root=tmp, request='tea room', allow_remove=allow_remove, **options)
+            prompts = [call.args[0] for call in reviewer.call_args_list]
+            self.review_dirs = [[path.name for path in call.kwargs['read_dirs']] for call in reviewer.call_args_list]
+            self.rendered = {call.args[1].name: V.read_layout(call.args[0])[0] for call in renderer.call_args_list}
         return hist, stop, objs, prompts
 
     def test_stops_when_the_model_says_good_and_ignores_edits_then(self):
@@ -172,34 +206,95 @@ class CritiqueLoopTests(unittest.TestCase):
         hist, stop, objs, prompts = self.run_loop([r1, r2])
         self.assertEqual(len(hist), 2); self.assertEqual([r['accepted'] for r in hist[0]['ops']], [True, False]); self.assertIn('stair', hist[0]['ops'][1]['reason'])
         self.assertAlmostEqual(objs[0].poly.centroid.x, 3.0, places=3)
-        self.assertIn('YOUR PREVIOUS ROUND (1)', prompts[1]); self.assertIn('refused by physics', prompts[1]); self.assertIn('There is no score', prompts[0]); self.assertNotIn('YOUR PREVIOUS ROUND', prompts[0])
+        self.assertIn('YOUR PREVIOUS ROUND (1)', prompts[1])
+        self.assertIn('violates hard constraint', prompts[1])
+        self.assertIn('"yaw": 45', prompts[1])
+        for file in hist[0]['images'] + hist[1]['images']:
+            self.assertIn(json.dumps(file), prompts[1])
+        self.assertNotIn('YOUR PREVIOUS ROUND', prompts[0])
+        self.assertEqual(self.review_dirs, [['round-1'], ['round-2', 'round-1']])
+        self.assertNotEqual(self.rendered['round-1'], self.rendered['round-2'])
 
     def test_round_limit_nothing_applicable_remove_switch_and_garbage_reply(self):
         spin = {'verdict': 'needs_work', 'impression': 'x', 'problems': [], 'ops': [{'instance': 0, 'op': 'place', 'x': 5, 'y': 3, 'yaw': 20}]}
         spin2 = {'verdict': 'needs_work', 'impression': 'x', 'problems': [], 'ops': [{'instance': 0, 'op': 'place', 'x': 5, 'y': 3, 'yaw': 40}]}
         hist, stop, _, _ = self.run_loop([spin, spin2], rounds=2); self.assertEqual(len(hist), 2); self.assertIn('round limit', stop)
+        self.assertNotEqual(self.rendered['round-2'], self.rendered['final-review'])
+        spin3 = dict(spin2, ops=[dict(spin2['ops'][0], yaw=60)])
+        hist, stop, _, _ = self.run_loop([spin, spin2, spin3])
+        self.assertEqual(len(hist), 3); self.assertIn('round limit (3)', stop)
         hist, stop, _, _ = self.run_loop([{'verdict': 'needs_work', 'impression': 'x', 'problems': [], 'ops': [{'instance': 99, 'op': 'remove'}]}]); self.assertIn('nothing', stop)
         hist, stop, objs, _ = self.run_loop([{'verdict': 'needs_work', 'impression': 'x', 'problems': [], 'ops': [{'instance': 0, 'op': 'remove'}]}], allow_remove=False)
         self.assertFalse(objs[0].removed); self.assertIn('disabled', hist[0]['ops'][0]['reason'])
-        hist, stop, objs, _ = self.run_loop([{'verdict': 'needs_work', 'impression': 'x', 'problems': [], 'ops': [{'instance': 0, 'op': 'remove'}]}, {'verdict': 'good', 'impression': 'ok', 'problems': [], 'ops': []}]); self.assertTrue(objs[0].removed)   # removal allowed by default
+        hist, stop, objs, prompts = self.run_loop([{'verdict': 'needs_work', 'impression': 'x', 'problems': [], 'ops': [{'instance': 0, 'op': 'remove'}]}, {'verdict': 'good', 'impression': 'ok', 'problems': [], 'ops': []}]); self.assertTrue(objs[0].removed)
+        self.assertIn('"id": 1, "image_label": 1', prompts[1])
         scene, objs, src = build_review_scene()
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(V, 'call_agy', lambda *a, **k: ('not json at all', '')), mock.patch.object(V, 'render_round', lambda *a, **k: []):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(V, 'call_agy', lambda *a, **k: ('not json at all', '')), mock.patch.object(V, 'render_round', self.fake_render):
             hist, stop = V.critique_loop(scene, objs, tmp, tmp, src, 100, False, {'house_size': 'Medium'}, root=Path(tmp))
         self.assertEqual(stop, 'unparseable model reply')
 
-    def test_external_file_protocol_waits_then_continues(self):
+    def test_external_cli_resumes_same_output_with_fake_reviews(self):
         scene, objs, src = build_review_scene()
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(V, 'render_round', lambda *a, **k: [('TOP', 'top.png')]):
-            ext = Path(tmp) / 'ext'
-            with self.assertRaises(V.WaitingForReply): V.critique_loop(scene, objs, tmp, tmp, src, 100, False, {'house_size': 'Medium'}, root=Path(tmp), external_dir=ext)
-            self.assertTrue((ext / 'round-1-request.txt').exists())
-            (ext / 'round-1-reply.json').write_text(json.dumps({'verdict': 'good', 'impression': 'ok', 'problems': [], 'ops': []}), encoding='utf-8')
-            hist, stop = V.critique_loop(scene, objs, tmp, tmp, src, 100, False, {'house_size': 'Medium'}, root=Path(tmp), external_dir=ext)
-        self.assertEqual(stop, 'the model judged the room good')
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(refine_script, 'room_bounds', return_value=REVIEW_ROOM.copy()),
+              mock.patch.object(refine_script, 'room_polygon', return_value=scene.polygon),
+              mock.patch.object(refine_script, 'room_keepouts', return_value=REVIEW_ROOM['keepouts']),
+              mock.patch.object(refine_script, 'FurnitureDB'),
+              mock.patch.object(R, 'load_objects', side_effect=lambda *args: build_review_scene()[1]),
+              mock.patch.object(V, 'render_round', self.fake_render),
+              mock.patch.object(V, 'call_agy', side_effect=AssertionError('external mode called a model')),
+              mock.patch('builtins.print')):
+            root = Path(tmp)
+            design, ext, out = root / 'design', root / 'ext', root / 'out'
+            design.mkdir()
+            input_path = design / 'layout.json'
+            V.write_layout(input_path, src, True)
+            input_bytes = input_path.read_bytes()
+            (design / 'design-report.json').write_text(json.dumps({
+                'house_size': 'Medium', 'placements': [obj.p for obj in objs], 'request': 'a quiet study',
+            }), encoding='utf-8')
+            args = ['--design-dir', str(design), '--out', str(out), '--external', str(ext),
+                    '--rounds', '2', '--no-remove', '--no-final-render']
 
-    def test_prompt_shows_facts_but_calls_them_not_a_score_and_has_unmirrored_axes(self):
+            self.assertEqual(refine_script.main(args), 2)
+            first = (ext / 'round-1-request.txt').read_text(encoding='utf-8')
+            self.assertIn('a quiet study', first)
+            self.assertIn('Removal is disabled', first)
+            self.assertEqual(refine_script.main(args), 2)
+            pending = ext / 'round-1-reply.json'
+            pending.write_text('{', encoding='utf-8')
+            self.assertEqual(refine_script.main(args), 2)
+            pending.write_text(json.dumps({
+                'verdict': 'needs_work', 'impression': 'Move one shelf', 'problems': [],
+                'ops': [{'instance': 0, 'op': 'place', 'x': 3, 'y': 2}, {'instance': 1, 'op': 'remove'}],
+            }), encoding='utf-8')
+            self.assertEqual(refine_script.main(args), 2)
+            second = (ext / 'round-2-request.txt').read_text(encoding='utf-8')
+            self.assertIn('YOUR PREVIOUS ROUND (1)', second)
+            self.assertIn('removal disabled (--no-remove)', second)
+            (ext / 'round-2-reply.json').write_text(json.dumps({
+                'verdict': 'needs_work', 'impression': 'Move it again', 'problems': [],
+                'ops': [{'instance': 0, 'op': 'place', 'x': 4, 'y': 3}],
+            }), encoding='utf-8-sig')
+            self.assertEqual(refine_script.main(args), 0)
+            raw_report = (out / 'refine-report.json').read_text(encoding='utf-8')
+            report = json.loads(raw_report)
+            self.assertEqual(report['last_review_verdict'], 'needs_work')
+            self.assertFalse(report['final_layout_reviewed'])
+            self.assertEqual(report['items_after'], len(objs))
+            self.assertEqual(set(report['facts_after']), {'facts', 'hard_violations'})
+            self.assertNotIn('score', raw_report)
+            self.assertTrue((out / 'final-review' / 'top.jpg').is_file())
+            layout, u16 = V.read_layout(out / 'layout.json')
+            self.assertTrue(u16)
+            self.assertEqual(layout['interiorFurniture'][0]['transform']['location'][:2], [400, 300])
+            self.assertEqual(input_path.read_bytes(), input_bytes)
+
+    def test_prompt_shows_physical_facts_planning_observations_and_unmirrored_axes(self):
         _, _, _, prompts = self.run_loop([{'verdict': 'good', 'impression': 'ok', 'problems': [], 'ops': []}])
-        self.assertIn('NOT a score', prompts[0]); self.assertIn('+x is image RIGHT', prompts[0]); self.assertNotIn('mirror', prompts[0].replace('NOT mirrored', ''))
+        self.assertIn('floor_area_excluding_stairs_m2', prompts[0])
+        self.assertIn('The tall shelf', prompts[0])
+        self.assertIn('+x is image RIGHT', prompts[0])
 
 
 class CompletionPolicyTests(unittest.TestCase):

@@ -160,13 +160,15 @@ class OverlapTests(unittest.TestCase):
         for p in scene.placements: self.assertFalse(Polygon(p['footprint_poly']).intersects(stairs), p)
         self.assertEqual(len(scene.placements), 20)
 
-    def test_overlap_is_not_a_hard_violation_but_is_scored(self):
+    def test_overlapping_footprints_are_legal_and_count_once_as_covered_floor(self):
         res = [directed_entry(0, 'storage', 3, directed_geometry('Shelf', 1.5, 0.5, 2.0), count=2)]
         scene = place_directed(res); solids = [s[2] for s in scene.solid]; pls = [p for p in scene.placements if p['layer'] in ('solid', 'seat')]
         objs = [R.Obj(i, p, it) for i, (p, it) in enumerate(zip(pls, solids))]; base = R.measure(scene, objs)
         objs[1].pivot = objs[0].pivot
         after = R.measure(scene, objs)
-        self.assertEqual(R.check(scene, objs), []); self.assertGreater(after['components']['overlap'], base['components']['overlap'])
+        covered = 'floor_area_covered_by_solid_and_seat_footprints_m2'
+        self.assertEqual(after['hard_violations'], [])
+        self.assertAlmostEqual(after['facts'][covered], base['facts'][covered] / 2)
 
 
 class OrientationTests(unittest.TestCase):
@@ -183,10 +185,10 @@ class OrientationTests(unittest.TestCase):
         scene = place_directed([directed_entry(0, 'architecture', 1, directed_geometry('Screen', 1.5, 0.1, 2.0, 'Fixture'), count=4, placement={'arrangement': 'line', 'facing': 'alternate'})])
         self.assertEqual(len({round((p['front_deg'] + p['yaw_degrees']) % 180) for p in scene.placements}), 2)
 
-    def test_model_facing_is_not_penalised_by_the_default_facing_rule(self):
+    def test_model_can_direct_storage_to_face_along_the_wall(self):
         res = [directed_entry(0, 'storage', 3, directed_geometry('Shelf', 1.5, 0.5, 2.0), count=1, placement={'facing': 'along_wall'})]
         scene = place_directed(res); it = scene.solid[0][2]; o = R.Obj(0, scene.placements[0], it)
-        self.assertIsNone(R.desired_facing(scene, o, [o]))
+        self.assertAlmostEqual(o.facing % 180, 90, places=3)
 
 
 class ArrangementTests(unittest.TestCase):
@@ -316,6 +318,22 @@ class HierarchicalPlanTests(unittest.TestCase):
     def test_game_cap_is_still_enforced(self):
         def too_many(name, prompt): return {'items': [{'role': 'decor', 'query': 'vase', 'count': 300, 'why': 'x'}]}
         with self.assertRaises(RuntimeError): self.run_plan(too_many)             # 2 zones x 300 > 450: rejected, retried, then reported
+
+    def test_zone_composition_observations_are_recorded_with_the_plan(self):
+        checks = [
+            {'focal_point': 'Low tea table seen through the arch', 'circulation': 'Enter through the south arch',
+             'negative_space': 'Leave window bay open'},
+            {'focal_point': 'Tall oak bookcase', 'circulation': 'Keep the aisle clear',
+             'negative_space': 'Leave a gap beside the chair'},
+        ]
+
+        def describe_zone(name, prompt):
+            index = int(name[4:6])
+            return zone_items(name, prompt) | {'composition_self_check': checks[index] | {'score': 10}}
+
+        plan, seen, _ = self.run_plan(describe_zone)
+        self.assertTrue(all('composition_self_check' in prompt for name, prompt in seen if name.startswith('zone')))
+        self.assertEqual(plan['concept']['zone_composition'], dict(zip(('Tea alcove', 'Library'), checks)))
 
     def test_bad_zone_reply_is_retried_with_feedback(self):
         calls = {'n': 0}
@@ -464,15 +482,22 @@ class StairOrientationTests(unittest.TestCase):
 
 
 class RefinementMeasureContractTests(unittest.TestCase):
-    def test_measure_states_it_is_not_a_score_and_lists_what_it_cannot_judge(self):
+    def test_measure_returns_only_physical_facts_and_hard_violations(self):
         from ffxiv_furniture.design import place as P, refine as R
         room = {'polygon': Polygon([(0, 0), (12, 0), (12, 8), (0, 8)]), 'ceiling_z': 6.5, 'corridor': None, 'keepouts': []}
         def geo(n, w, d, h, c, **i): return {'name': n, 'length': w, 'width': d, 'height': h, 'category': c, 'lo': [-w / 2, -d / 2, 0.0], 'hi': [w / 2, d / 2, h], **i}
         res = [{'zone_index': 0, 'zone': 'z', 'area_fraction': 1.0, 'role': 'storage', 'count': 3, 'query': 'q', 'item_id': 1, 'geometry': geo('Shelf', 1.5, 0.5, 2.0, 'Furniture/Shelf', ptype='floor')}]
         scene, _ = P.place_all(room, res); solids = [s[2] for s in scene.solid]; pls = [p for p in scene.placements if p['layer'] in ('solid', 'seat')]
         objs = [R.Obj(i, p, it) for i, (p, it) in enumerate(zip(pls, solids))]; m = R.measure(scene, objs)
-        for banned in ('total', 'weighted_average', 'weakest', 'weakest_penalty'): self.assertNotIn(banned, m)
-        self.assertIn('NOT a quality score', m['kind']); self.assertTrue(any('looks good' in u for u in m['not_measured'])); self.assertEqual(set(m['components']), set(R.COMPONENTS))
+        self.assertEqual(m, {
+            'facts': {
+                'furniture_count': 3,
+                'floor_area_excluding_stairs_m2': 96.0,
+                'floor_area_covered_by_solid_and_seat_footprints_m2': 2.25,
+                'floor_area_outside_solid_and_seat_footprints_m2': 93.75,
+            },
+            'hard_violations': [],
+        })
 
 
 if __name__ == '__main__':
