@@ -248,41 +248,37 @@ def _boot():
     if scope == "exterior":
         from .exterior import ExteriorCatalog, ExteriorRoom, ExteriorSession
 
-        _cat = ExteriorCatalog(layout.get("houseSize", "Small"))
-        _room = ExteriorRoom(
-            layout.get("houseSize", "Small"), layout.get("exteriorFixture", []), db_path=_cat.path
+        catalog = ExteriorCatalog(layout.get("houseSize", "Small"))
+        room = ExteriorRoom(
+            layout.get("houseSize", "Small"), layout.get("exteriorFixture", []), db_path=catalog.path
         )
-        _sess = ExteriorSession(
+        session_cls, furniture_key = ExteriorSession, "exteriorFurniture"
+    else:
+        catalog = Catalog()
+        if os.environ.get("DECO_STYLE"):
+            for fx in layout["interiorFixture"]:
+                if fx["type"] == "District":
+                    fx["name"] = os.environ["DECO_STYLE"]
+        style = next(f["name"] for f in layout["interiorFixture"] if f["type"] == "District").replace(
+            " ", ""
+        )
+        room = Room(style, layout.get("houseSize", "Medium"))
+        session_cls, furniture_key = Session, "interiorFurniture"
+    try:
+        session = session_cls(
             name,
-            _cat,
-            _room,
+            catalog,
+            room,
             SESS_DIR,
-            seed_layout={k: v for k, v in layout.items() if k != "exteriorFurniture"},
+            seed_layout={k: v for k, v in layout.items() if k != furniture_key},
             from_layout=layout if os.environ.get("DECO_FROM_LAYOUT") == "1" else None,
             max_patch=max_patch,
         )
-        _room = _sess.room
-        return _sess
-    _cat = Catalog()
-    if os.environ.get("DECO_STYLE"):
-        for fx in layout["interiorFixture"]:
-            if fx["type"] == "District":
-                fx["name"] = os.environ["DECO_STYLE"]
-    style = next(f["name"] for f in layout["interiorFixture"] if f["type"] == "District").replace(
-        " ", ""
-    )
-    _room = Room(style, layout.get("houseSize", "Medium"))
-    _sess = Session(
-        name,
-        _cat,
-        _room,
-        SESS_DIR,
-        seed_layout={k: v for k, v in layout.items() if k != "interiorFurniture"},
-        from_layout=layout if os.environ.get("DECO_FROM_LAYOUT") == "1" else None,
-        max_patch=max_patch,
-    )
-    _room = _sess.room  # persisted state (including switched style) wins over environment/seed
-    return _sess
+    except Exception:
+        catalog.db.close()
+        raise
+    _cat, _room, _sess = catalog, session.room, session
+    return session
 
 
 def _wrap(fn):

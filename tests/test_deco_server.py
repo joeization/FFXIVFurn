@@ -128,6 +128,99 @@ class _ServerBase(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+class SessionPersistenceTests(unittest.TestCase):
+
+    def test_failed_edits_and_history_keep_live_and_reloaded_sessions_in_sync(self):
+        from ffxiv_furniture.deco.exterior import ExteriorCatalog, ExteriorRoom, ExteriorSession
+
+        yard_catalog = ExteriorCatalog('Small')
+        self.addCleanup(yard_catalog.db.close)
+        for cls, cat, space, place in (
+            (Session, catalog(), room(), P('Hingan Sofa', [0, -3, 0])),
+            (ExteriorSession, yard_catalog, ExteriorRoom('Small'),
+             dict(op='place', item_id=6475, position=[6, 5, 0])),
+        ):
+            with self.subTest(scope=cls.scope), tempfile.TemporaryDirectory() as tmp:
+                layout = {'houseSize': space.house_size, cls.scope + 'Scale': 25}
+                s = cls('test', cat, space, tmp, seed_layout=layout)
+                sid = s.snapshot('empty')['snapshot_id']
+                iid = s.apply([place])['changed'][0]['instance_id']
+                move = dict(op='move', instance_id=iid, delta=[0.25, 0, 0])
+                s.apply([move])
+                s.undo()
+                path = s.dir / 'state.json'
+
+                for tool, kwargs in (
+                    (server.batch, dict(operations=[move, place])),
+                    (server.undo, {}),
+                    (server.redo, {}),
+                    (server.restore, dict(snapshot_id=sid)),
+                    (server.snapshot, dict(label='after restore')),
+                ):
+                    with self.subTest(tool=tool.__name__):
+                        original = path.read_bytes()
+                        saved = json.loads(original)
+
+                        def check_session(current):
+                            self.assertEqual(current.revision, saved['revision'])
+                            self.assertEqual(current._state(), saved['state'])
+                            self.assertEqual(current.undo_stack, saved['undo'])
+                            self.assertEqual(current.redo_stack, saved['redo'])
+                            self.assertEqual(current.snapshots, saved['snapshots'])
+                            self.assertEqual(current.seed, saved['seed'])
+
+                        def fail_replace(src, dst):
+                            self.assertEqual(dst, path)
+                            self.assertEqual(path.read_bytes(), original)
+                            check_session(s)
+                            raise OSError('injected replace failure')
+
+                        with patch.object(server, '_boot', return_value=s), patch.object(server, '_sess', s):
+                            with patch('ffxiv_furniture.deco.core.os.replace', side_effect=fail_replace) as replace:
+                                with self.assertRaises(ToolError) as caught:
+                                    tool(**kwargs)
+                                replace.assert_called_once()
+                            error = json.loads(str(caught.exception))['error']
+                            self.assertEqual(error['code'], 'IO_ERROR')
+                            self.assertEqual(error['revision'], saved['revision'])
+                            self.assertEqual(path.read_bytes(), original)
+                            self.assertEqual(list(s.dir.glob('state.*.tmp')), [])
+                            check_session(s)
+                            check_session(cls('test', cat, space, tmp))
+                            self.assertTrue(tool(**kwargs)['ok'])
+
+    def test_failed_import_is_reported_and_can_be_retried(self):
+        for scope, size, item_id, name in (
+            ('interior', 'Medium', catalog().item(name='Hingan Sofa')['id'], 'Hingan Sofa'),
+            ('exterior', 'Small', 6475, 'Moogle Letter Box'),
+        ):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as tmp:
+                item = dict(itemId=item_id, name=name,
+                            transform=dict(location=[25, 50, 0], rotation=[0, 0, 0, 1]))
+                layout = dict(houseSize=size, interiorScale=25, exteriorScale=25,
+                              interiorFixture=[dict(type='District', name='Shirogane')])
+                layout[scope + 'Furniture'] = [item]
+                seed_path = Path(tmp) / 'seed.json'
+                seed_path.write_text(json.dumps(layout), encoding='utf-8')
+                env = dict(DECO_SCOPE=scope, DECO_SEED=str(seed_path), DECO_SESSION='import',
+                           DECO_FROM_LAYOUT='1', DECO_STYLE='', DECO_MAX_PATCH='')
+                with (patch.dict(os.environ, env), patch.object(server, 'SESS_DIR', Path(tmp)),
+                      patch.object(server, '_sess', None), patch.object(server, '_cat', None),
+                      patch.object(server, '_room', None)):
+                    with patch('ffxiv_furniture.deco.core.os.fsync', side_effect=OSError('injected fsync failure')):
+                        with self.assertRaises(ToolError) as caught:
+                            server.status()
+                    error = json.loads(str(caught.exception))['error']
+                    self.assertEqual(error['code'], 'IO_ERROR')
+                    self.assertIsNone(error['revision'])
+                    self.assertIsNone(server._sess)
+                    self.assertIsNone(server._cat)
+                    self.assertIsNone(server._room)
+                    self.assertEqual(list((Path(tmp) / 'import').glob('state.*')), [])
+                    self.assertEqual(server.status()['count'], 1)
+                    self.addCleanup(server._sess.cat.db.close)
+                    self.assertEqual(server._sess.instances['i1']['pivot'], [1, 2, 0])
+
 class UnknownKwargTests(_ServerBase):
 
     def test_camera_dict_unknown_key_rejected(self):

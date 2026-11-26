@@ -150,6 +150,15 @@ class ExteriorProfileTests(unittest.TestCase):
             newer['exteriorFixture'] = []
             src = Path(tmp) / 'interior-r9.json'
             src.write_bytes(b'\xff\xfe' + json.dumps(newer).encode('utf-16-le'))
+            path = session.dir / 'state.json'
+            saved = path.read_bytes()
+            with patch.object(session, '_save', side_effect=OSError('injected write failure')):
+                with self.assertRaises(DecoError) as caught:
+                    session.refresh_indoor(src)
+            self.assertEqual(caught.exception.code, 'IO_ERROR')
+            self.assertEqual(session.revision, rev)
+            self.assertEqual(session.layout_dict(), before)
+            self.assertEqual(path.read_bytes(), saved)
             r = session.refresh_indoor(src)
             self.assertEqual(r['revision'], rev + 1)
             self.assertIn('interiorFurniture', r['changed_fields'])

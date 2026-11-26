@@ -4,6 +4,7 @@ import json
 import math
 import tempfile
 import unittest
+from unittest.mock import patch
 from ffxiv_furniture.deco.core import Catalog, DecoError, Room, Session
 from pathlib import Path
 from tests.support import P, catalog, has_seed, needs_seed, read_layout, room, seed, session
@@ -194,6 +195,10 @@ class SessionOperationTests(unittest.TestCase):
             self.assertEqual(s.layout_dict(), seed_layout)
             s.apply([dict(op='move', instance_id='i1', delta=[1, 0, 0]),
                      dict(op='rotate', instance_id='i1', yaw_deg=90, anchor='pivot')])
+            path = s.dir / 'state.json'
+            state = read_layout(path)
+            state.pop('format_version')
+            path.write_text(json.dumps(state), encoding='utf-8')
             s = Session('test', cat, room(), tmp)
             result = read_layout(s.export('plan')['layout']['path'])
             expected = copy.deepcopy(seed_layout)
@@ -201,6 +206,35 @@ class SessionOperationTests(unittest.TestCase):
             transform['location'] = [37.5, -125, 0]
             transform['rotation'] = [0, 0, math.sin(math.pi / 4), math.cos(math.pi / 4)]
             self.assertEqual(result, expected)
+
+    def test_legacy_state_with_missing_source_transform_requires_default_scale(self):
+        cat = catalog()
+        item = cat.item(name='Hingan Sofa')
+        populated = dict(instances={'i1': dict(id='i1', item_id=item['id'], name=item['name'],
+                                               pivot=[0.125, -1.25, 0], yaw=0)}, next_id=2)
+        empty = dict(instances={}, next_id=2)
+        for scale, in_history in ((100, False), (25, False), (25, True)):
+            with self.subTest(scale=scale, in_history=in_history), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'legacy' / 'state.json'
+                path.parent.mkdir()
+                payload = dict(
+                    name='legacy', revision=1, state=empty if in_history else populated,
+                    undo=[dict(state=populated, label='remove', revision=0)] if in_history else [],
+                    redo=[], snapshots={},
+                    seed=dict(houseSize='Medium', interiorScale=scale,
+                              interiorFixture=[dict(type='District', name='Shirogane')]),
+                )
+                path.write_text(json.dumps(payload), encoding='utf-8')
+                before = path.read_bytes()
+                if scale == 100:
+                    resumed = Session('legacy', cat, room(), tmp)
+                    transform = resumed.layout_dict()['interiorFurniture'][0]['transform']
+                    self.assertEqual(transform['location'], [12.5, -125, 0])
+                else:
+                    with self.assertRaisesRegex(DecoError, 'Re-import the layout') as caught:
+                        Session('legacy', cat, room(), tmp)
+                    self.assertEqual(caught.exception.code, 'LEGACY_SCALE')
+                self.assertEqual(path.read_bytes(), before)
 
     def test_import_rejects_transforms_and_attachments_the_session_cannot_edit(self):
         cat = catalog()
@@ -534,14 +568,14 @@ class SessionInputTests(unittest.TestCase):
         sid = s.snapshot('x')['snapshot_id']
         s.apply([dict(op='fixture', type='Light', name='Oasis Pendant Lamp')])
         seen = []
-        orig = s.validate
+        orig = Session.validate
 
-        def spy(inst, issues, op_index=None):
+        def spy(pending, inst, issues, op_index=None):
             n0 = len(issues)
-            orig(inst, issues, op_index)
+            orig(pending, inst, issues, op_index)
             seen.extend((i['code'] for i in issues[n0:]))
-        s.validate = spy
-        s.restore(sid)
+        with patch.object(Session, 'validate', spy):
+            s.restore(sid)
         self.assertIn('CEILING_LIGHT_CONFLICT', seen)
         self.assertEqual(s.fixtures['Light']['name'], big)
 

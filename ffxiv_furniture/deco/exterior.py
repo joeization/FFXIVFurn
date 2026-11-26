@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from pathlib import Path
-import json, math, os, hashlib
+import json, math, hashlib
 from shapely.geometry import Polygon
 from .core import (
     Catalog, Session, Room, DecoError, DB_PATH, _export_item, _imported_pose,
@@ -135,43 +135,17 @@ class ExteriorRoom:
 
 
 class ExteriorSession(Session):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        if self.cat.scope != "exterior":
-            raise DecoError("SCOPE_MISMATCH", "ExteriorSession needs an exterior catalog")
+    scope = "exterior"
 
-    def _save(self):
-        d = dict(
-            name=self.name,
-            scope="exterior",
-            house_size=self.room.house_size,
-            revision=self.revision,
-            state=self._state(),
-            undo=self.undo_stack,
-            redo=self.redo_stack,
-            snapshots=self.snapshots,
-            seed=self.seed,
-            catalog=self.cat.sha(),
-            max_patch=self.max_patch,
-            id_floor=self.next_id,
+    def _room_for_state(self, st, seed):
+        return ExteriorRoom(
+            self.room.house_size, self._fixture_list(st.get("fixtures", {}), seed), db_path=self.cat.path
         )
-        tmp = self.dir / "state.json.tmp"
-        tmp.write_text(json.dumps(d), encoding="utf-8")
-        os.replace(tmp, self.dir / "state.json")
-
-    def _set_state(self, st):
-        room = ExteriorRoom(
-            self.room.house_size, self._fixture_list(st.get("fixtures", {})), db_path=self.cat.path
-        )
-        self.instances = deepcopy(st["instances"])
-        self.next_id = max(self.next_id, st["next_id"])
-        self.fixtures = deepcopy(st.get("fixtures", {}))
-        self.room = room
-        self.instances_view = None
 
     def _import(self, layout):
         scale = _layout_scale(layout, "exterior")
-        self.seed = {k: deepcopy(v) for k, v in layout.items() if k != "exteriorFurniture"}
+        seed = {k: deepcopy(v) for k, v in layout.items() if k != "exteriorFurniture"}
+        st = self._state()
         for f in layout.get("exteriorFurniture", []):
             pivot, yaw = _imported_pose(f, scale)
             it = self.cat.item(f["itemId"])
@@ -179,9 +153,8 @@ class ExteriorSession(Session):
                 raise DecoError("BAD_INPUT", "Conflicting exterior itemId/name")
             if self.cat._too_new(it["id"]):
                 raise DecoError("ITEM_TOO_NEW", it["name"])
-            iid = f"i{self.next_id}"
-            self.next_id += 1
-            self.instances[iid] = dict(
+            iid = self._new_id(st)
+            st["instances"][iid] = dict(
                 id=iid,
                 item_id=it["id"],
                 name=it["name"],
@@ -191,13 +164,13 @@ class ExteriorSession(Session):
             )
             color = _layout_color(f)
             if color:
-                self.instances[iid]["color"] = color
-        self.room = ExteriorRoom(self.room.house_size, self.seed.get("exteriorFixture", []))
-        if len(self.instances) > self.room.limit:
+                st["instances"][iid]["color"] = color
+        if len(st["instances"]) > self.room.limit:
             raise DecoError("BUDGET_EXCEEDED", "Exterior furnishing cap exceeded")
+        self._commit(st, seed=seed)
 
-    def _fixture_list(self, selections):
-        rows = deepcopy((self.seed or {}).get("exteriorFixture", []))
+    def _fixture_list(self, selections, seed):
+        rows = deepcopy((seed or {}).get("exteriorFixture", []))
         for key, row in selections.items():
             cat = category_for_type(key)
             matches = [r for r in rows if category_for_type(r.get("type")) == cat]
@@ -219,7 +192,7 @@ class ExteriorSession(Session):
             name=row["name"], item_id=row["item_id"]
         )
         try:
-            ExteriorProfile(self.room.house_size, self._fixture_list(st["fixtures"])).scene()
+            ExteriorProfile(self.room.house_size, self._fixture_list(st["fixtures"], self.seed)).scene()
         except ValueError as error:
             raise DecoError("GEOMETRY_UNAVAILABLE", str(error)) from error
         return set(), set()
@@ -260,14 +233,7 @@ class ExteriorSession(Session):
     def restore(self, sid):
         if sid not in self.snapshots:
             raise DecoError("UNKNOWN_SNAPSHOT", str(sid))
-        st = deepcopy(self.snapshots[sid]["state"])
-        self.undo_stack.append(
-            dict(revision=self.revision, state=self._state(), label="restore " + sid)
-        )
-        self.redo_stack = []
-        self._set_state(st)
-        self.revision += 1
-        self._save()
+        self._commit_edit(self.snapshots[sid]["state"], f"restore {sid}")
         return self.status()
 
     def refresh_indoor(self, layout_path):
@@ -285,15 +251,13 @@ class ExteriorSession(Session):
             raise DecoError("BAD_INPUT", f"Layout houseSize {layout.get('houseSize') if isinstance(layout, dict) else None!r} does not match this {self.room.house_size} yard")
         if self.seed is None:
             raise DecoError("IO_ERROR", "Session has no seed")
-        keep = {k: v for k, v in self.seed.items() if k.startswith("exterior")}
-        old = self.seed
-        self.seed = {k: deepcopy(v) for k, v in layout.items() if not k.startswith("exterior")}
-        self.seed.update(keep)
-        changed = sorted(k for k in set(old) | set(self.seed) if not k.startswith("exterior") and old.get(k) != self.seed.get(k))
-        self.revision += 1
-        self._save()
-        return dict(ok=True, revision=self.revision, source=str(path.resolve()), changed_fields=changed,
-                    interior_items=len(self.seed.get("interiorFurniture", [])))
+        seed = {k: deepcopy(v) for k, v in layout.items() if not k.startswith("exterior")}
+        seed.update((k, v) for k, v in self.seed.items() if k.startswith("exterior"))
+        changed = sorted(k for k in self.seed.keys() | seed.keys() if self.seed.get(k) != seed.get(k))
+        source = str(path.resolve())
+        self._commit(advance=True, seed=seed)
+        return dict(ok=True, revision=self.revision, source=source, changed_fields=changed,
+                    interior_items=len(seed.get("interiorFurniture", [])))
 
     def status(self):
         result = super().status()
@@ -307,7 +271,7 @@ class ExteriorSession(Session):
         if self.seed is None:
             raise DecoError("IO_ERROR", "Session has no seed")
         d = deepcopy(self.seed)
-        d["exteriorFixture"] = self._fixture_list(self.fixtures)
+        d["exteriorFixture"] = self._fixture_list(self.fixtures, self.seed)
         scale = _layout_scale(d, "exterior")
         d["exteriorFurniture"] = [_export_item(inst, scale) for inst in self.instances.values()]
         return d

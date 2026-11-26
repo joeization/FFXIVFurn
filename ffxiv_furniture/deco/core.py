@@ -9,7 +9,7 @@ floating, blocked circulation are LEGAL. Nothing is ever silently moved/rotated/
 """
 
 from __future__ import annotations
-import re, copy, hashlib, json, math, os, sqlite3
+import re, copy, hashlib, json, math, os, sqlite3, tempfile
 from pathlib import Path
 from ..config import source_path, catalog_path
 
@@ -997,9 +997,13 @@ def _export_item(inst, scale):
 
 
 class Session:
+    scope = "interior"
+
     def __init__(
         self, name, catalog, room, base_dir, seed_layout=None, from_layout=None, max_patch=None
     ):
+        if getattr(catalog, "scope", "interior") != self.scope:
+            raise DecoError("SCOPE_MISMATCH", f"Session needs an {self.scope} catalog")
         self.name = name
         self.cat = catalog
         self.max_patch = max_patch
@@ -1026,9 +1030,8 @@ class Session:
             self._load()
         elif from_layout is not None:
             self._import(from_layout)
-            self._save()
         else:
-            self._save()
+            self._commit()
 
     # -------- persistence
     def _state(self):
@@ -1041,73 +1044,135 @@ class Session:
             }
         )
 
-    def _set_state(self, st):
+    def _room_for_state(self, st, seed):
         legacy_style = next(
             (
                 f["name"]
-                for f in (self.seed or {}).get("interiorFixture", [])
+                for f in (seed or {}).get("interiorFixture", [])
                 if f["type"] == "District"
             ),
             self.room.style,
         ).replace(" ", "")
         style = st.get("style", legacy_style)
-        room = self.room if self.room.style == style else Room(style, self.room.house_size)
-        self.instances = copy.deepcopy(st["instances"])
-        # Restoring content must not recycle identities handed to clients.
-        self.next_id = max(self.next_id, st["next_id"])
-        self.fixtures = copy.deepcopy(st.get("fixtures", {}))
+        return self.room if self.room.style == style else Room(style, self.room.house_size)
+
+    def _install_state(self, st, room):
+        self.instances = st["instances"]
+        self.next_id = st["next_id"]
+        self.fixtures = st.get("fixtures", {})
         self.room = room
         self.instances_view = None
 
-    def _save(self):
-        d = dict(
-            name=self.name,
-            revision=self.revision,
-            state=self._state(),
-            undo=self.undo_stack,
-            redo=self.redo_stack,
-            snapshots=self.snapshots,
-            seed=self.seed,
-            catalog=self.cat.sha(),
-            max_patch=self.max_patch,
-            id_floor=self.next_id,
-        )
-        tmp = self.dir / "state.json.tmp"
-        tmp.write_text(json.dumps(d), encoding="utf-8")
-        os.replace(tmp, self.dir / "state.json")
+    def _commit(self, st=None, *, advance=False, undo=None, redo=None, snapshots=None, seed=None):
+        seed = self.seed if seed is None else seed
+        if st is None:
+            state, room = self._state(), self.room
+        else:
+            state = copy.deepcopy(st)
+            # Restoring content must not recycle identities handed to clients.
+            state["next_id"] = max(self.next_id, state["next_id"])
+            room = self._room_for_state(state, seed)
+            state["style"] = room.style
+            state.setdefault("fixtures", {})
+        revision = self.revision + int(advance)
+        undo = self.undo_stack if undo is None else undo
+        redo = self.redo_stack if redo is None else redo
+        snapshots = self.snapshots if snapshots is None else snapshots
+        try:
+            self._save(dict(
+                format_version=1,
+                name=self.name,
+                scope=self.scope,
+                house_size=room.house_size,
+                revision=revision,
+                state=state,
+                undo=undo,
+                redo=redo,
+                snapshots=snapshots,
+                seed=seed,
+                catalog=self.cat.sha(),
+                max_patch=self.max_patch,
+                id_floor=state["next_id"],
+            ))
+        except OSError as error:
+            raise DecoError("IO_ERROR", f"Could not save session {self.name!r}: {error}") from error
+        if st is not None:
+            self._install_state(state, room)
+        self.seed = seed
+        self.revision = revision
+        self.undo_stack = undo
+        self.redo_stack = redo
+        self.snapshots = snapshots
+
+    def _save(self, data):
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.dir, prefix="state.", suffix=".tmp",
+                delete=False,
+            ) as f:
+                tmp = Path(f.name)
+                f.write(json.dumps(data))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.dir / "state.json")
+        except BaseException:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
 
     def _load(self):
         d = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
-        if d.get("scope", "interior") != getattr(self.cat, "scope", "interior"):
+        if d.get("scope", "interior") != self.scope:
             raise DecoError(
                 "SCOPE_MISMATCH", "Use a separate named session for interior and exterior"
             )
-        saved_size = (d.get("seed") or {}).get("houseSize")
+        seed = d["seed"]
+        saved_size = (seed or {}).get("houseSize")
         if saved_size is not None and saved_size != self.room.house_size:
             raise DecoError(
                 "HOUSE_MISMATCH",
                 f"Saved session is {saved_size!r}; use a matching DECO_SEED or a new session name",
             )
+        state = d["state"]
+        states = [state] + [e["state"] for e in d["undo"] + d["redo"]]
+        states.extend(e["state"] for e in d["snapshots"].values())
+        if (self.scope == "interior" and "format_version" not in d
+                and (seed or {}).get("interiorScale", 100) != 100):
+            # Pre-fix imports hard-coded 100 and kept no source transforms. A retained
+            # transform identifies a corrected import even when other items were placed later.
+            if any(st["instances"] for st in states) and not any(
+                (inst.get("source_item") or {}).get("transform")
+                for st in states for inst in st["instances"].values()
+            ):
+                raise DecoError(
+                    "LEGACY_SCALE",
+                    "This legacy session may contain incorrect item positions. Re-import the layout "
+                    "with DECO_FROM_LAYOUT=1 into a new named session.",
+                )
+        room = self._room_for_state(state, seed)
+        state["next_id"] = max(self.next_id, d.get("id_floor", 1), *(s.get("next_id", 1) for s in states))
+        self._install_state(state, room)
         self.max_patch = d.get("max_patch", self.max_patch)
         self.cat.max_patch = self.max_patch
-        self.seed = d["seed"]
+        self.seed = seed
         self.revision = d["revision"]
-        self._set_state(d["state"])
         self.undo_stack = d["undo"]
         self.redo_stack = d["redo"]
         self.snapshots = d["snapshots"]
-        states = [d["state"]] + [e["state"] for e in self.undo_stack + self.redo_stack] + [e["state"] for e in self.snapshots.values()]
-        self.next_id = max(self.next_id, d.get("id_floor", 1), *(s.get("next_id", 1) for s in states))
 
     def _import(self, layout):
         scale = _layout_scale(layout, "interior")
-        self.seed = {k: copy.deepcopy(v) for k, v in layout.items() if k != "interiorFurniture"}
+        seed = {k: copy.deepcopy(v) for k, v in layout.items() if k != "interiorFurniture"}
+        st = self._state()
         for f in layout.get("interiorFurniture", []):
             pivot, yaw = _imported_pose(f, scale)
             it = self.cat.item(f["itemId"])
-            iid = f"i{self.next_id}"
-            self.next_id += 1
-            self.instances[iid] = dict(
+            iid = self._new_id(st)
+            st["instances"][iid] = dict(
                 id=iid,
                 item_id=it["id"],
                 name=it["name"],
@@ -1117,7 +1182,8 @@ class Session:
             )
             color = _layout_color(f)
             if color:
-                self.instances[iid]["color"] = color
+                st["instances"][iid]["color"] = color
+        self._commit(st, seed=seed)
 
     # -------- geometry
     def footprint(self, inst):
@@ -1717,24 +1783,19 @@ class Session:
                     )
                 )
         if not issues:
-            old_room, old_fixtures = self.room, self.fixtures
-            try:
-                self.fixtures = st.get("fixtures", {})
-                if st.get("style", self.room.style) != self.room.style:
-                    self.room = Room(st["style"], self.room.house_size)
-                    touched.update(st["instances"])
-                self.instances_view = st["instances"]
-                for iid in touched:
-                    if iid in st["instances"]:
-                        n0 = len(issues)
-                        self.validate(st["instances"][iid], issues)
-                        for x in issues[n0:]:
-                            x["op_index"] = idx_of.get(iid)
-                self._budget(st["instances"], issues)
-            finally:
-                self.room = old_room
-                self.fixtures = old_fixtures
-                self.instances_view = None
+            pending = copy.copy(self)
+            pending.fixtures = st.get("fixtures", {})
+            if st["style"] != self.room.style:
+                pending.room = self._room_for_state(st, self.seed)
+                touched.update(st["instances"])
+            pending.instances_view = st["instances"]
+            for iid in touched:
+                if iid in st["instances"]:
+                    n0 = len(issues)
+                    pending.validate(st["instances"][iid], issues)
+                    for x in issues[n0:]:
+                        x["op_index"] = idx_of.get(iid)
+            pending._budget(st["instances"], issues)
         advisory = [
             i
             for i in issues
@@ -1745,13 +1806,7 @@ class Session:
             a["severity"] = "advisory"
         if issues:
             raise DecoError("REJECTED", f"{len(issues)} problem(s); nothing was changed", issues)
-        self.undo_stack.append(
-            dict(revision=self.revision, state=self._state(), label=label or ops[0].get("op"))
-        )
-        self.redo_stack = []
-        self._set_state(st)
-        self.revision += 1
-        self._save()
+        self._commit_edit(st, label or ops[0].get("op"))
         return dict(
             ok=True,
             revision=self.revision,
@@ -1792,78 +1847,53 @@ class Session:
         return w[:8]
 
     # -------- history
+    def _history_entry(self, label):
+        return dict(revision=self.revision, state=self._state(), label=label)
+
+    def _commit_edit(self, st, label):
+        self._commit(st, advance=True, undo=[*self.undo_stack, self._history_entry(label)], redo=[])
+
     def undo(self):
         if not self.undo_stack:
             raise DecoError("NOTHING_TO_UNDO", "undo stack empty")
-        u = self.undo_stack.pop()
-        self.redo_stack.append(dict(revision=self.revision, state=self._state(), label="undo"))
-        self._set_state(u["state"])
-        self.revision += 1
-        self._save()
+        self._commit(self.undo_stack[-1]["state"], advance=True, undo=self.undo_stack[:-1],
+                     redo=[*self.redo_stack, self._history_entry("undo")])
         return self.status()
 
     def redo(self):
         if not self.redo_stack:
             raise DecoError("NOTHING_TO_REDO", "redo stack empty")
-        r = self.redo_stack.pop()
-        self.undo_stack.append(dict(revision=self.revision, state=self._state(), label="redo"))
-        self._set_state(r["state"])
-        self.revision += 1
-        self._save()
+        self._commit(self.redo_stack[-1]["state"], advance=True, redo=self.redo_stack[:-1],
+                     undo=[*self.undo_stack, self._history_entry("redo")])
         return self.status()
 
     def snapshot(self, label):
         sid = f"s{len(self.snapshots) + 1}"
-        self.snapshots[sid] = dict(
-            label=label, revision=self.revision, state=self._state(), sha=self.state_hash()
-        )
-        self._save()
+        sha = self.state_hash()
+        entry = dict(**self._history_entry(label), sha=sha)
+        self._commit(snapshots={**self.snapshots, sid: entry})
         return dict(
             ok=True,
             snapshot_id=sid,
             revision=self.revision,
-            state_sha256=self.snapshots[sid]["sha"],
+            state_sha256=sha,
         )
 
     def restore(self, sid):
         if sid not in self.snapshots:
             raise DecoError("UNKNOWN_SNAPSHOT", f"unknown snapshot {sid!r}")
         st = self.snapshots[sid]["state"]
+        pending = copy.copy(self)
+        pending.fixtures = st.get("fixtures", {})
+        pending.room = self._room_for_state(st, self.seed)
+        pending.instances_view = st["instances"]
         issues = []
-        previous, previous_fixtures = self.room, self.fixtures
-        try:
-            self.fixtures = st.get("fixtures", {})
-            self.room = Room(
-                house_size=previous.house_size,
-                style=st.get(
-                    "style",
-                    next(
-                        (
-                            f["name"]
-                            for f in (self.seed or {}).get("interiorFixture", [])
-                            if f["type"] == "District"
-                        ),
-                        previous.style,
-                    ),
-                ).replace(" ", ""),
-            )
-            self.instances_view = st["instances"]
-            for inst in st["instances"].values():
-                self.validate(inst, issues)
-        finally:
-            self.room = previous
-            self.fixtures = previous_fixtures
-            self.instances_view = None
+        for inst in st["instances"].values():
+            pending.validate(inst, issues)
         issues = [i for i in issues if i["code"] not in self.ADVISORY]
         if issues:
             raise DecoError("REJECTED", "snapshot no longer validates", issues)
-        self.undo_stack.append(
-            dict(revision=self.revision, state=self._state(), label=f"restore {sid}")
-        )
-        self.redo_stack = []
-        self._set_state(st)
-        self.revision += 1
-        self._save()
+        self._commit_edit(st, f"restore {sid}")
         return self.status()
 
     def state_hash(self):
