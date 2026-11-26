@@ -9,6 +9,37 @@ from unittest.mock import patch
 
 class ExteriorProfileTests(unittest.TestCase):
 
+    def test_imported_yard_export_preserves_unknown_transform_fields(self):
+        from ffxiv_furniture.deco.exterior import ExteriorCatalog, ExteriorRoom, ExteriorSession
+
+        cat = ExteriorCatalog('Small')
+        self.addCleanup(cat.db.close)
+        item = dict(itemId=6475, name='Moogle Letter Box', future={'keep': True},
+                    transform=dict(location=[60, 50, 0], rotation=[0, 0, 0, -1],
+                                   scale=[1, 1, 1], marker='keep'),
+                    properties={'color': '781A1A80', 'material': 'keep'}, attachments=[])
+        layout = dict(houseSize='Small', exteriorScale=10, exteriorFurniture=[item])
+        with tempfile.TemporaryDirectory() as tmp:
+            s = ExteriorSession('test', cat, ExteriorRoom('Small'), tmp, from_layout=layout)
+            result = read_layout(s.export('yard')['layout']['path'])
+            self.assertEqual(result['exteriorFurniture'], [item])
+
+    def test_yard_ids_stay_unique_across_undo_branch_and_reload(self):
+        from ffxiv_furniture.deco.exterior import ExteriorCatalog, ExteriorRoom, ExteriorSession
+
+        cat = ExteriorCatalog('Small')
+        self.addCleanup(cat.db.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            s = ExteriorSession('test', cat, ExteriorRoom('Small'), tmp)
+            place = dict(op='place', item_id=6475, position=[6, 5, 0])
+            first = s.apply([place])['changed'][0]['instance_id']
+            s.undo()
+            second = s.apply([place])['changed'][0]['instance_id']
+            s.undo()
+            s = ExteriorSession('test', cat, ExteriorRoom('Small'), tmp)
+            third = s.apply([place])['changed'][0]['instance_id']
+            self.assertEqual(len({first, second, third}), 3)
+
     def test_native_small_component_transforms_and_slots(self):
         mod = importlib.import_module('ffxiv_furniture.exteriors')
         actors = mod.native_exterior_actors('Small')

@@ -61,18 +61,8 @@ def render_round(layout_path, out, objs, *, root, state=None):
     if len(jobs) > 1:
         with ProcessPoolExecutor(len(jobs)) as ex: list(ex.map(_render_job, jobs))
     elif jobs: _render_job(jobs[0])
-    files = []
-    top = out / 'three' / 'view-01-labeled.png'
-    if top.exists(): files.append(('TOP view (+x right, +y up; walls hidden)', str(top.resolve())))
-    m = json.loads((out / 'main' / 'manifest.json').read_text(encoding='utf-8'))
-    state.setdefault('main_cameras', [v['camera'] for v in m['views']])
-    for k, v in enumerate(m['views'], 1):
-        p = out / 'main' / f'view-{k:02d}-labeled.png'
-        if p.exists(): files.append((f"{v['camera'].get('name', k)} view", str(p.resolve())))
-    for k, c in enumerate(cams, 1):
-        p = out / 'zones' / f'view-{k:02d}-labeled.png'
-        if p.exists(): files.append((f"{c['name']} (close-up)", str(p.resolve())))
-    return files
+    state.setdefault('main_cameras', [v['camera'] for v in _manifest_views(out / 'main')])
+    return _cached_files(out)
 
 
 def furniture_rows(objs):
@@ -85,17 +75,20 @@ def furniture_rows(objs):
     return rows
 
 
+def _manifest_views(directory):
+    path = directory / 'manifest.json'
+    return json.loads(path.read_text(encoding='utf-8'))['views'] if path.is_file() else []
+
+
 def _cached_files(out_dir):
-    out_dir = Path(out_dir); files = []
-    top = out_dir / 'three' / 'view-01-labeled.png'
-    if top.exists(): files.append(('TOP view (+x right, +y up; walls hidden)', str(top.resolve())))
-    m = json.loads((out_dir / 'main' / 'manifest.json').read_text(encoding='utf-8'))
-    for k, v in enumerate(m['views'], 1):
-        p = out_dir / 'main' / f'view-{k:02d}-labeled.png'
-        if p.exists(): files.append((f"{v['camera'].get('name', k)} view", str(p.resolve())))
-    for k in range(1, 9):
-        p = out_dir / 'zones' / f'view-{k:02d}-labeled.png'
-        if p.exists(): files.append((f'close-up {k}', str(p.resolve())))
+    captions = {'three': 'TOP view (+x right, +y up; walls hidden)',
+                'main': '{name} view', 'zones': '{name} (close-up)'}
+    files = []
+    for group, caption in captions.items():
+        for i, view in enumerate(_manifest_views(Path(out_dir) / group), 1):
+            image = Path(view['image'])
+            if image.is_file():
+                files.append((caption.format(name=view['camera'].get('name', i)), str(image.resolve())))
     return files
 
 
@@ -145,7 +138,7 @@ def critique_loop(scene, objs, design_dir, out_dir, src_layout, scale, u16, repo
     for n in range(1, rounds + 1):
         rd = out_dir / f'round-{n}'; rd.mkdir(parents=True, exist_ok=True)
         lp = rd / 'layout.json'; write_layout(lp, export_layout(src_layout, objs, scale), u16)
-        if (rd / 'main' / 'view-01-labeled.png').exists() and (rd / 'review-request.txt').exists():
+        if (rd / 'main' / 'manifest.json').exists() and (rd / 'review-request.txt').exists():
             files = _cached_files(rd); facts = R.measure(scene, objs)   # resume after a file-protocol reply: reuse the render already judged for this state
         else:
             files = render_round(lp, rd, objs, root=root, state=render_state); facts = R.measure(scene, objs)

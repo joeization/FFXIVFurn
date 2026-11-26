@@ -4,6 +4,14 @@ import math
 from .housing import validate_layout_budget
 
 
+def rotate_quaternion_z(rotation, degrees):
+    """Apply a world Z rotation to an XYZW quaternion."""
+    x, y, z, w = rotation
+    angle = math.radians(degrees) / 2
+    s, c = math.sin(angle), math.cos(angle)
+    return [c*x - s*y, c*y + s*x, c*z + s*w, c*w - s*z]
+
+
 def build_layout(db, seed, placements, *, scope='interior'):
     """Replace the selected furniture scope using DB identities; preserve other fields.
 

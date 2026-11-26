@@ -4,7 +4,10 @@ from copy import deepcopy
 from pathlib import Path
 import json, math, os, hashlib
 from shapely.geometry import Polygon
-from .core import Catalog, Session, Room, DecoError, DB_PATH, quat_to_yaw, prune_old_exports
+from .core import (
+    Catalog, Session, Room, DecoError, DB_PATH, _export_item, _imported_pose,
+    _layout_color, _layout_scale, prune_old_exports,
+)
 from ..exteriors import (
     ExteriorProfile,
     KINDS,
@@ -150,6 +153,7 @@ class ExteriorSession(Session):
             seed=self.seed,
             catalog=self.cat.sha(),
             max_patch=self.max_patch,
+            id_floor=self.next_id,
         )
         tmp = self.dir / "state.json.tmp"
         tmp.write_text(json.dumps(d), encoding="utf-8")
@@ -160,34 +164,16 @@ class ExteriorSession(Session):
             self.room.house_size, self._fixture_list(st.get("fixtures", {})), db_path=self.cat.path
         )
         self.instances = deepcopy(st["instances"])
-        self.next_id = st["next_id"]
+        self.next_id = max(self.next_id, st["next_id"])
         self.fixtures = deepcopy(st.get("fixtures", {}))
         self.room = room
         self.instances_view = None
 
     def _import(self, layout):
-        scale = layout.get("exteriorScale")
-        if (
-            not isinstance(scale, (float, int))
-            or isinstance(scale, bool)
-            or not math.isfinite(scale)
-            or scale <= 0
-        ):
-            raise DecoError("BAD_INPUT", "Invalid exteriorScale")
+        scale = _layout_scale(layout, "exterior")
         self.seed = {k: deepcopy(v) for k, v in layout.items() if k != "exteriorFurniture"}
         for f in layout.get("exteriorFurniture", []):
-            t = f["transform"]
-            q = t["rotation"]
-            if (
-                f.get("attachments")
-                or t.get("scale", [1, 1, 1]) != [1, 1, 1]
-                or len(q) != 4
-                or abs(q[0]) + abs(q[1]) > 1e-6
-            ):
-                raise DecoError(
-                    "BAD_INPUT",
-                    "Imported yard items require yaw-only unit transforms and no attachments",
-                )
+            pivot, yaw = _imported_pose(f, scale)
             it = self.cat.item(f["itemId"])
             if it["name"] != f["name"]:
                 raise DecoError("BAD_INPUT", "Conflicting exterior itemId/name")
@@ -199,13 +185,13 @@ class ExteriorSession(Session):
                 id=iid,
                 item_id=it["id"],
                 name=it["name"],
-                pivot=[v / scale for v in t["location"]],
-                yaw=quat_to_yaw(q),
+                pivot=pivot,
+                yaw=yaw,
                 source_item=deepcopy(f),
             )
-            color = f.get("properties", {}).get("color")
+            color = _layout_color(f)
             if color:
-                self.instances[iid]["color"] = color[:6]
+                self.instances[iid]["color"] = color
         self.room = ExteriorRoom(self.room.house_size, self.seed.get("exteriorFixture", []))
         if len(self.instances) > self.room.limit:
             raise DecoError("BUDGET_EXCEEDED", "Exterior furnishing cap exceeded")
@@ -322,33 +308,8 @@ class ExteriorSession(Session):
             raise DecoError("IO_ERROR", "Session has no seed")
         d = deepcopy(self.seed)
         d["exteriorFixture"] = self._fixture_list(self.fixtures)
-        scale = d.get("exteriorScale")
-        if (
-            not isinstance(scale, (int, float))
-            or isinstance(scale, bool)
-            or not math.isfinite(scale)
-            or scale <= 0
-        ):
-            raise DecoError("BAD_INPUT", "Invalid exteriorScale")
-        items = []
-        for inst in self.instances.values():
-            item = deepcopy(inst.get("source_item", {}))
-            a = math.radians(inst["yaw"])
-            item.update(
-                itemId=inst["item_id"],
-                name=inst["name"],
-                transform=dict(
-                    location=[round(v * scale, 6) for v in inst["pivot"]],
-                    rotation=[0, 0, math.sin(a / 2), math.cos(a / 2)],
-                    scale=[1, 1, 1],
-                ),
-                attachments=[],
-            )
-            item.setdefault("properties", {}).pop("color", None)
-            if inst.get("color"):
-                item["properties"]["color"] = inst["color"] + "FF"
-            items.append(item)
-        d["exteriorFurniture"] = items
+        scale = _layout_scale(d, "exterior")
+        d["exteriorFurniture"] = [_export_item(inst, scale) for inst in self.instances.values()]
         return d
 
     def export(self, name):

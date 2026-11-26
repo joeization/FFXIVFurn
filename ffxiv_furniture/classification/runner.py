@@ -4,7 +4,7 @@ import hashlib
 from pathlib import Path
 import time
 from . import PROMPT_VERSION
-from .client import Client, parse_response
+from .client import Client, assistant_content, parse_response
 from .prompts import visual_prompt
 from .state import cached_job, claim, connect, digest, dumps, read_json, write_json
 from .validation import validate_items
@@ -26,10 +26,10 @@ def execute_job(db, run_dir, client, kind, phase, messages, validator, metadata,
     if not claim(db, job_id, kind, phase, client.model, identity, PROMPT_VERSION,
                  lease=max(900, client.timeout * 8)):
         return cached_job(db, job_id), True
-    # Do not persist base64 repeatedly in SQLite; the hash identifies exact payload, inputs recorded in raw request file.
-    write_json(Path(run_dir) / 'requests' / f'{job_id}.json', identity)
-    conversation = list(messages)
     try:
+        # The request file records the exact inputs; SQLite stores their hash.
+        write_json(Path(run_dir) / 'requests' / f'{job_id}.json', identity)
+        conversation = list(messages)
         for repair in range(2):
             started = time.monotonic()
             raw, error = None, None
@@ -62,8 +62,11 @@ def execute_job(db, run_dir, client, kind, phase, messages, validator, metadata,
                 return result, False
             if repair == 0:
                 # Same image-bearing prompt, one format repair; never use reasoning_content as answer.
-                content = raw.get('choices', [{}])[0].get('message', {}).get('content', '') if isinstance(raw, dict) else ''
-                conversation += [{'role': 'assistant', 'content': content or ''},
+                try:
+                    content = assistant_content(raw)
+                except ValueError:
+                    content = ''
+                conversation += [{'role': 'assistant', 'content': content},
                                  {'role': 'user', 'content': 'Repair JSON once. Validation error: ' + error +
                                   '. Recheck exact IDs/schema against original supplied images. Return only corrected JSON.'}]
             else:

@@ -19,6 +19,7 @@ from .lighting import resolve_mood, emitter_light, apply_light_budget
 
 from ..geometry_mesh import read_static_mesh_triangles
 from ..housing import validate_layout_budget
+from ..layout import rotate_quaternion_z
 
 from ..house_profiles import HOUSE_PROFILES,DEFAULT_CATALOG_CANDIDATES,room_keepouts,stair_actors,structure_record
 
@@ -42,10 +43,17 @@ def quaternion_matrix(q):
         [2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y)]])
 
 
+def _interior_scale(layout):
+    scale = layout.get('interiorScale')
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError('Invalid layout scale')
+    return scale
+
+
 def apply_patch(layout,patch,source_hash,max_translation_m=2):
     if set(patch)!={'base_layout_sha256','changes'} or patch['base_layout_sha256']!=source_hash:raise ValueError('Patch must bind exact input layout hash')
     if not isinstance(patch['changes'],list) or not 1<=len(patch['changes'])<=10:raise ValueError('Patch must change1..10 instances')
-    result=deepcopy(layout);seen=set();scale=result['interiorScale']
+    scale=_interior_scale(layout);result=deepcopy(layout);seen=set()
     for change in patch['changes']:
         if not set(change)<={'instance_id','delta_translation_m','yaw_delta_degrees'} or 'instance_id' not in change:raise ValueError('Only existing instance transform deltas can be patched')
         label=change['instance_id']
@@ -60,8 +68,7 @@ def apply_patch(layout,patch,source_hash,max_translation_m=2):
         angle=change.get('yaw_delta_degrees',0)
         if isinstance(angle,bool) or not isinstance(angle,(int,float)) or not math.isfinite(angle) or abs(angle)>180:raise ValueError('Invalid yaw delta')
         t['location']=[old+d*scale for old,d in zip(t['location'],delta)]
-        x,y,z,w=t['rotation'];s=math.sin(math.radians(angle)/2);c=math.cos(math.radians(angle)/2)
-        t['rotation']=[c*x-s*y,c*y+s*x,c*z+s*w,c*w-s*z]
+        t['rotation']=rotate_quaternion_z(t['rotation'], angle)
         quaternion_matrix(t['rotation'])
     validate_layout_budget(result)
     return result
@@ -109,8 +116,7 @@ def run_pipeline(layout_path,output_dir,*,basement_context=False,db_path=None,ca
         from .exterior import render_exterior
         return render_exterior(layout,out,data=data,input_path=layout_path,source_hash=source_hash,db_path=db_path,cameras=cameras,size=size,mirror_view=mirror_view,dye_mode=dye_mode,display_gamma=display_gamma,lighting=lighting,labels=labels,debug_buffers=debug_buffers,artifacts=artifacts,image_prefix=image_prefix,overwrite=overwrite,view_names=view_names)
     if patch is not None:layout=apply_patch(layout,patch,source_hash)
-    budget=validate_layout_budget(layout);scale=layout['interiorScale']
-    if isinstance(scale,bool) or not isinstance(scale,(int,float)) or not math.isfinite(scale) or scale<=0:raise ValueError('Invalid layout scale')
+    budget=validate_layout_budget(layout);scale=_interior_scale(layout)
     house_size=layout.get('houseSize');profile=HOUSE_PROFILES.get(house_size)
     if profile is None:raise ValueError(f'No measured room profile for houseSize {house_size!r}')
     items=layout.get('interiorFurniture',[])

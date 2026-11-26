@@ -1,8 +1,9 @@
 """Reading / exporting ReMakePlace layouts for the refinement loop."""
 from __future__ import annotations
 import json
-import math
+from copy import deepcopy
 from pathlib import Path
+from ..layout import rotate_quaternion_z
 
 
 def read_layout(p):
@@ -11,13 +12,19 @@ def read_layout(p):
 
 def export_layout(src_layout, objs, scale):
     """Copy of the source layout with every non-removed object at its current pose (objs are in the same order as src_layout['interiorFurniture'])."""
-    out = json.loads(json.dumps(src_layout)); items = []
-    for o, it in zip(objs, src_layout['interiorFurniture']):
-        if o.removed: continue
-        it = json.loads(json.dumps(it)); a = math.radians(o.yaw) / 2
-        it['transform']['location'] = [o.pivot[0] * scale, o.pivot[1] * scale, o.z * scale]; it['transform']['rotation'] = [0, 0, math.sin(a), math.cos(a)]
-        items.append(it)
-    out['interiorFurniture'] = items; return out
+    out = deepcopy(src_layout)
+    items = []
+    for obj, item in zip(objs, out['interiorFurniture'], strict=True):
+        if obj.removed:
+            continue
+        transform = item['transform']
+        transform['location'] = [obj.pivot[0] * scale, obj.pivot[1] * scale, obj.z * scale]
+        delta = (obj.yaw - obj.p['yaw_degrees']) % 360
+        if delta:
+            transform['rotation'] = rotate_quaternion_z(transform['rotation'], delta)
+        items.append(item)
+    out['interiorFurniture'] = items
+    return out
 
 
 def write_layout(path, layout, u16):

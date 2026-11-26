@@ -47,7 +47,7 @@ class Client:
         return self._request('/chat/completions', payload)
 
 
-def parse_response(raw):
+def assistant_content(raw):
     # reasoning_content is deliberately never treated as an answer.
     if not isinstance(raw, dict):
         raise ValueError('Response must be an object')
@@ -58,7 +58,11 @@ def parse_response(raw):
         raise ValueError('Missing assistant content') from error
     if not isinstance(content, str) or not content.strip():
         raise ValueError('Missing answer content (reasoning alone is not JSON)')
-    text = content.strip()
+    return content
+
+
+def parse_response(raw):
+    text = assistant_content(raw).strip()
     if text.startswith('```'):
         lines = text.splitlines()
         if len(lines) < 3 or lines[-1].strip() != '```':

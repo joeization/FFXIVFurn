@@ -116,6 +116,45 @@ def build_review_scene():
 
 
 class CritiqueLoopTests(unittest.TestCase):
+    def test_review_uses_render_manifest_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            expected = []
+            for group, name in (('three', 'top'), ('main', 'overview'), ('zones', 'zone: Study')):
+                directory = out / group
+                directory.mkdir()
+                image = directory / 'view-01-labeled.jpg'
+                image.touch()
+                (directory / 'manifest.json').write_text(
+                    json.dumps({'views': [{'image': str(image), 'camera': {'name': name}}]}),
+                    encoding='utf-8',
+                )
+                expected.append(str(image.resolve()))
+            state = {}
+            views = V.render_round(out / 'layout.json', out, [], root=ROOT, state=state)
+            self.assertEqual([image for _, image in views], expected)
+            self.assertEqual(V._cached_files(out), views)
+            self.assertEqual(state['main_cameras'], [{'name': 'overview'}])
+
+    def test_refinement_export_rejects_mismatched_object_count(self):
+        _, objs, layout = build_review_scene()
+        with self.assertRaises(ValueError):
+            V.export_layout(layout, objs[:-1], 100)
+
+    def test_refinement_export_preserves_source_tilt_and_scale(self):
+        _, objs, layout = build_review_scene()
+        source = layout['interiorFurniture'][0]['transform']
+        source.update(rotation=[0.5, 0, 0, math.sqrt(0.75)], scale=[1, 2, 1], future='keep')
+        objs[0].yaw = objs[0].p['yaw_degrees']
+        copied = V.export_layout(layout, objs, 100)['interiorFurniture'][0]['transform']
+        self.assertEqual(copied['rotation'], source['rotation'])
+        objs[0].yaw += 90
+        rotated = V.export_layout(layout, objs, 100)['interiorFurniture'][0]['transform']
+        self.assertEqual(rotated['scale'], source['scale'])
+        self.assertEqual(rotated['future'], 'keep')
+        for actual, expected in zip(rotated['rotation'], [math.sqrt(0.125)] * 2 + [math.sqrt(0.375)] * 2):
+            self.assertAlmostEqual(actual, expected)
+
     def run_loop(self, replies, rounds=3, allow_remove=True):
         scene, objs, src = build_review_scene(); prompts = []; it = iter(replies)
         def agy(prompt, **kw): prompts.append(prompt); return json.dumps(next(it)), ''

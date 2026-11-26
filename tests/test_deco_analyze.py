@@ -6,6 +6,11 @@ from tests.support import P, session
 
 class AnalyzeTest(unittest.TestCase):
 
+    def test_enormous_path_width_has_no_reachable_region(self):
+        result = an.analyze(session(), path_width=1e308)['reachability']
+        self.assertGreater(result['walkable_m2'], 0)
+        self.assertTrue(result['unreachable_regions'])
+
     def test_closed_box_is_inaccessible_and_a_door_opens_it(self):
         from ffxiv_furniture.deco.analyze import analyze
         B = 'Blank Minimalist Partition'

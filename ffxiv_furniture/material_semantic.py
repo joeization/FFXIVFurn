@@ -26,7 +26,12 @@ class MaterialIndex(SemanticIndex):
                 if rid not in valid:
                     c.execute('DELETE FROM material_vectors WHERE rowid=?', (rid,))
                     c.execute('DELETE FROM material_embedding_metadata WHERE material_rowid=?', (rid,)); stats['removed'] += 1
-        done = {r[0]: r[1] for r in c.execute('SELECT material_rowid,text_hash FROM material_embedding_metadata')}
+        done = {r[0]: r[1] for r in c.execute(
+            '''SELECT m.material_rowid,m.text_hash FROM material_embedding_metadata m
+               JOIN material_vectors v ON v.rowid=m.material_rowid
+               WHERE m.model=? AND m.dimension=? AND m.pipeline=?''',
+            (self.model, DIMENSION, PIPELINE),
+        )}
         todo = [r for r in rows if done.get(r[0]) != text_hash(r[1])]
         stats['unchanged'] = len(rows) - len(todo)
         for i in range(0, len(todo), batch_size):

@@ -34,6 +34,9 @@ thumbnail_decoder = load_script('prepare_thumbnails')
 
 
 class FurnitureDBTests(unittest.TestCase):
+    def test_search_offset_beyond_sqlite_integer_range_is_empty(self):
+        self.assertEqual(self.db.search_furniture(offset=2**63), [])
+
     def test_availability_tristate_and_filter(self):
         self.db.add_furniture(1, 'unknown')
         self.db.add_furniture(2, 'market', marketable=True, cash_shop=False)
@@ -344,6 +347,13 @@ class LayoutExportTests(unittest.TestCase):
 
 
 class HousingConstraintTests(unittest.TestCase):
+    def test_deep_attachments_raise_the_housing_cap_error(self):
+        nested = []
+        for _ in range(1200):
+            nested = [{'attachments': nested}]
+        with self.assertRaisesRegex(ValueError, 'Large interior furnishing cap exceeded: 1200>600'):
+            validate_layout_budget({'houseSize': 'Large', 'interiorFurniture': nested})
+
     def test_scope_crud_and_strict_search(self):
         with FurnitureDB(':memory:') as db:
             db.add_furniture(1,'inside',scope='interior');db.add_furniture(2,'outside',scope='exterior');db.add_furniture(3,'unknown')

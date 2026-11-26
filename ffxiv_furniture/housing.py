@@ -17,13 +17,31 @@ FLOORS={
 }
 
 
-def count_instances(items,ancestors=()):
-    if not isinstance(items,list):raise ValueError('Furniture/attachments must be arrays')
-    count=0
-    for item in items:
-        if not isinstance(item,dict):raise ValueError('Furniture instances must be objects')
-        if id(item) in ancestors:raise ValueError('Cyclic attachments')
-        count+=1+count_instances(item.get('attachments',[]),ancestors+(id(item),))
+def count_instances(items):
+    if not isinstance(items, list):
+        raise ValueError('Furniture/attachments must be arrays')
+    count = 0
+    active = set()
+    stack = [(iter(items), None)]
+    end = object()
+    while stack:
+        siblings, parent = stack[-1]
+        item = next(siblings, end)
+        if item is end:
+            active.discard(parent)
+            stack.pop()
+            continue
+        if not isinstance(item, dict):
+            raise ValueError('Furniture instances must be objects')
+        if id(item) in active:
+            raise ValueError('Cyclic attachments')
+        children = item.get('attachments', [])
+        if not isinstance(children, list):
+            raise ValueError('Furniture/attachments must be arrays')
+        count += 1
+        if children:
+            active.add(id(item))
+            stack.append((iter(children), id(item)))
     return count
 
 

@@ -162,6 +162,20 @@ class BadInputTests(_ServerBase):
             fn(*a, **kw)
         self.assertEqual(code_of(c.exception), 'BAD_INPUT', str(c.exception))
 
+    def test_inspect_requires_both_ordered_region_bounds(self):
+        for bounds in (
+            dict(region_min=[0, 0]),
+            dict(region_min=[], region_max=[1, 1]),
+            dict(region_min=[1, 1], region_max=[0, 0]),
+            dict(region_min=[0, 0], region_max=[1, float('inf')]),
+        ):
+            with self.subTest(bounds=bounds):
+                self.assertBad(server.inspect, **bounds)
+
+    def test_search_rejects_unknown_mode(self):
+        with patch.object(server, '_cat', self.s.cat):
+            self.assertBad(server.search_furniture, mode='typo')
+
     def test_wrap_maps_value_type_key_errors_and_keeps_traceback(self):
         for exc in (ValueError('v'), TypeError('t'), KeyError('k')):
 
@@ -431,6 +445,11 @@ class MCPFlatOutputTests(unittest.TestCase):
         from PIL import Image
         with Image.open(a['image']) as im:
             self.assertEqual((im.format, im.size), ('JPEG', (48, 32)))
+
+    @needs_seed('Apartment')
+    def test_crop_metadata_reports_output_size(self):
+        result = self.render(crop=[0, 0, 48, 32])
+        self.assertEqual((result['width'], result['height']), (48, 32))
 
     @needs_seed('Apartment')
     def test_diagnostics_are_explicit_flat_and_named(self):

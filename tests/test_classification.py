@@ -180,6 +180,26 @@ class ClassificationClientTests(ClassificationFixture, unittest.TestCase):
 
 
 class ClassificationRunnerTests(ClassificationFixture, unittest.TestCase):
+    def test_missing_choices_still_gets_one_repair_attempt(self):
+        batch = self.sampled()['images'][:4]
+        client = MockClient()
+        responses = [{'choices': []}, raw(answer([row['anon_id'] for row in batch]))]
+        with patch.object(client, 'chat', side_effect=responses) as chat:
+            result = self.classify(client, max_batches=1)
+        self.assertEqual(result['new_batches'], 1)
+        self.assertEqual(chat.call_count, 2)
+
+    def test_failed_request_log_can_be_retried_immediately(self):
+        self.sampled()
+        client = MockClient()
+        with patch('ffxiv_furniture.classification.runner.write_json',
+                   side_effect=OSError('request log unavailable')):
+            with self.assertRaises(OSError):
+                self.classify(client, max_batches=1)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(self.classify(client, max_batches=1)['new_batches'], 1)
+        self.assertEqual(len(client.calls), 1)
+
     def test_real_image_payload_privacy_and_resume(self):
         self.sampled()
         client=MockClient()

@@ -185,15 +185,18 @@ def analyze(sess, level='ground', start=None, path_width=0.8, front_depth=0.6):
     if start is None and level == 'basement':
         _fa = room.stair_info()['basement']['foot_access']; start = (_fa.centroid.x, _fa.centroid.y)
     sx, sy = start if start else ((room.door_xy[0], room.door_xy[1] - 0.6) if level == 'ground' else ((lambda c: (c.x, c.y - 1.0))(room.stair_info()['up']['arrival_access'].centroid)))   # upper: just beyond the arrival steps
-    r = max(1, int(path_width / 2 / STEP)); narrow = _erode(free, r); seed = cell(sx, sy)
+    r = max(1, int(min(path_width / 2 / STEP, min(nx, ny))))
+    narrow = np.zeros_like(free) if r == min(nx, ny) else _erode(free, r)
+    seed = cell(sx, sy)
     if not narrow[seed]:
         js, is_ = np.where(narrow)
         if len(js): k = int(np.argmin((js - seed[0]) ** 2 + (is_ - seed[1]) ** 2)); seed = (int(js[k]), int(is_[k]))
     reach_w = _flood(narrow, seed); s0 = cell(sx, sy); reach_any = _flood(free, s0 if free[s0] else seed)
     # a cell counts as reachable at path width if it is within r cells of a reachable narrow cell
     near = reach_w.copy()
-    for _ in range(r):
-        o = near.copy(); o[1:, :] |= near[:-1, :]; o[:-1, :] |= near[1:, :]; o[:, 1:] |= near[:, :-1]; o[:, :-1] |= near[:, 1:]; near = o
+    if near.any():
+        for _ in range(r):
+            o = near.copy(); o[1:, :] |= near[:-1, :]; o[:-1, :] |= near[1:, :]; o[:, 1:] |= near[:, :-1]; o[:, :-1] |= near[:, 1:]; near = o
     pending = free & ~near; lab = np.zeros(free.shape, bool); unreachable = []
     for j in range(ny):
         for i in range(nx):

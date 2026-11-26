@@ -292,5 +292,7 @@ class FurnitureDB:
         sql = 'SELECT f.id FROM furniture f'
         if clauses:
             sql += ' WHERE '+' AND '.join(clauses)
+        if offset >= 2**63:
+            return []
         rows = self.connection.execute(sql+' ORDER BY f.id LIMIT ? OFFSET ?', [*args, limit, offset]).fetchall()
         return [self.get_furniture(r['id']) for r in rows]

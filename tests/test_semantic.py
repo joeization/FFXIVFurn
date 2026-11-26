@@ -274,6 +274,56 @@ with FurnitureDB(sys.argv[1]) as db:
 
 
 class SemanticScopeTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec('sqlite_vec'), 'optional sqlite-vec not installed')
+    def test_deco_semantic_filters_before_pagination_and_ignores_stale_vectors(self):
+        from ffxiv_furniture.deco.core import Catalog
+
+        with FurnitureDB(':memory:') as db:
+            db.connection.executemany(
+                "INSERT INTO furniture (id,name,description,scope) VALUES (?,?,'original','interior')",
+                [(i, str(i)) for i in range(1, 404)],
+            )
+            db.connection.commit()
+            index = SemanticIndex(db, local_files_only=True)
+            blob = vector_blob([1] + [0] * (DIMENSION - 1))
+            other = vector_blob([0, 1] + [0] * (DIMENSION - 2))
+
+            def embed(texts, *, query=False, **kwargs):
+                if query:
+                    return [blob]
+                return [blob if row_id < 401 else other for row_id in batch_ids]
+
+            batch_ids = range(1, 404)
+            cat = Catalog.__new__(Catalog)
+            cat.db = db.connection
+            cat.scope = 'interior'
+            cat._emb = index.embedder
+            with patch.object(index.embedder, 'embed', side_effect=embed):
+                index.refresh(batch_size=len(batch_ids))
+                db.update_furniture(403, description='changed')
+                with (patch.object(cat, 'item', side_effect=lambda i: {'id': i, 'ptype': 'wall' if i >= 401 else 'floor'}),
+                      patch.object(cat, '_rows', side_effect=lambda ids, _: ids)):
+                    self.assertEqual(cat.search('wall', 'semantic', ['wall'], limit=1), ([401], True))
+                    self.assertEqual(cat.search('wall', 'semantic', ['wall'], limit=1, offset=1), ([402], False))
+
+    @unittest.skipUnless(importlib.util.find_spec('sqlite_vec'), 'optional sqlite-vec not installed')
+    def test_material_refresh_rebuilds_missing_vectors_and_stale_metadata(self):
+        from ffxiv_furniture.material_semantic import MaterialIndex
+
+        with FurnitureDB(':memory:') as db:
+            db.connection.execute('CREATE TABLE house_materials (visual_description TEXT)')
+            db.connection.executemany('INSERT INTO house_materials VALUES (?)', [('floor',), ('wall',)])
+            db.connection.commit()
+            index = MaterialIndex(db, local_files_only=True)
+            blob = vector_blob([1] + [0] * (DIMENSION - 1))
+            with patch.object(index.embedder, 'embed', side_effect=lambda texts, **kw: [blob] * len(texts)):
+                self.assertEqual(index.refresh_materials()['indexed'], 2)
+                with db.connection:
+                    db.connection.execute('DELETE FROM material_vectors WHERE rowid=1')
+                    db.connection.execute("UPDATE material_embedding_metadata SET pipeline='old' WHERE material_rowid=2")
+                self.assertEqual(index.refresh_materials()['indexed'], 2)
+                self.assertEqual(db.connection.execute('SELECT COUNT(*) FROM material_vectors').fetchone()[0], 2)
+
     @unittest.skipUnless(importlib.util.find_spec('sqlite_vec'),'optional sqlite_vec absent')
     def test_semantic_scope_filter_before_topk(self):
         from ffxiv_furniture.semantic import SemanticIndex,vector_blob

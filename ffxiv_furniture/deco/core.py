@@ -325,6 +325,8 @@ class Catalog:
         offset = max(0, int(offset))
         if mode == "semantic":
             return self._semantic(query, placement_types, tags_all, limit, offset)
+        if mode != "text":
+            raise DecoError("BAD_INPUT", "mode must be text or semantic")
         words = [w for w in query.lower().split() if w]
         where = ["b.scope=?"]
         args = [self.scope]
@@ -364,11 +366,16 @@ class Catalog:
         if any(ch.isalpha() and ord(ch) > 0x24F for ch in query):
             raise DecoError("SEMANTIC_UNAVAILABLE", "semantic queries must be English")
         blob = self._emb.embed([query], query=True)[0]
+        self.db.create_function("semantic_text_hash", 1, S.text_hash, deterministic=True)
         rows = self.db.execute(
-            """SELECT f.id, vec_distance_cosine(v.embedding,?) d FROM furniture f JOIN furniture_vectors v ON v.rowid=f.id
-               WHERE f.scope=? ORDER BY d LIMIT ?""",
-            (blob, self.scope, 400),
-        ).fetchall()
+            """SELECT f.id, vec_distance_cosine(v.embedding,?) d FROM furniture f
+               JOIN furniture_vectors v ON v.rowid=f.id
+               JOIN furniture_embedding_metadata m ON m.furniture_id=f.id
+               WHERE f.scope=? AND m.model=? AND m.pipeline=? AND m.dimension=?
+               AND trim(f.description)!='' AND m.text_hash=semantic_text_hash(f.description)
+               ORDER BY d, f.id""",
+            (blob, self.scope, S.MODEL, S.PIPELINE, S.DIMENSION),
+        )
         out = []
         for r in rows:
             it = self.item(r[0]) if self._ok(r[0]) else None
@@ -382,6 +389,8 @@ class Catalog:
             ):
                 continue
             out.append((it["id"], 1 - r[1]))
+            if len(out) > offset + limit:
+                break
         page = out[offset : offset + limit]
         return self._rows([i for i, _ in page], {i: s for i, s in page}), len(out) > offset + limit
 
@@ -940,6 +949,53 @@ def quat_to_yaw(q):
     return math.degrees(2 * math.atan2(q[2], q[3])) % 360
 
 
+def _layout_scale(layout, scope):
+    key = scope + "Scale"
+    scale = _num(layout.get(key), key)
+    if scale <= 0:
+        raise DecoError("BAD_INPUT", f"{key} must be positive")
+    return scale
+
+
+def _imported_pose(item, scale):
+    transform = item["transform"]
+    rotation = _vec(transform["rotation"], 4, "rotation")
+    if (item.get("attachments") or transform.get("scale", [1, 1, 1]) != [1, 1, 1]
+            or abs(rotation[0]) + abs(rotation[1]) > 1e-6
+            or abs(sum(v * v for v in rotation) - 1) > 1e-5):
+        raise DecoError("BAD_INPUT", "Imported items require normalized yaw-only XYZW rotations, unit scale and no attachments")
+    pivot = [v / scale for v in _vec(transform["location"], 3, "location")]
+    if not all(math.isfinite(v) for v in pivot):
+        raise DecoError("BAD_INPUT", "Imported location exceeds the scene scale")
+    return pivot, quat_to_yaw(rotation)
+
+
+def _layout_color(item):
+    color = (item.get("properties") or {}).get("color")
+    return color[:6].upper() if isinstance(color, str) and len(color) >= 6 else None
+
+
+def _export_item(inst, scale):
+    item = copy.deepcopy(inst.get("source_item"))
+    if item is None:
+        item = {"transform": {"scale": [1, 1, 1]}, "properties": {}, "attachments": []}
+    item.update(itemId=inst["item_id"], name=inst["name"])
+    transform = item["transform"]
+    location = transform.get("location")
+    if location is None or [v / scale for v in location] != inst["pivot"]:
+        transform["location"] = [v * scale for v in inst["pivot"]]
+    if "rotation" not in transform or quat_to_yaw(transform["rotation"]) != inst["yaw"]:
+        angle = math.radians(inst["yaw"]) / 2
+        transform["rotation"] = [0, 0, math.sin(angle), math.cos(angle)]
+    color = inst.get("color")
+    if color != _layout_color(item):
+        if color:
+            item["properties"] = {**(item.get("properties") or {}), "color": color + "FF"}
+        else:
+            item["properties"].pop("color", None)
+    return item
+
+
 class Session:
     def __init__(
         self, name, catalog, room, base_dir, seed_layout=None, from_layout=None, max_patch=None
@@ -1044,9 +1100,10 @@ class Session:
         self.next_id = max(self.next_id, d.get("id_floor", 1), *(s.get("next_id", 1) for s in states))
 
     def _import(self, layout):
-        self.seed = {k: v for k, v in layout.items() if k != "interiorFurniture"}
+        scale = _layout_scale(layout, "interior")
+        self.seed = {k: copy.deepcopy(v) for k, v in layout.items() if k != "interiorFurniture"}
         for f in layout.get("interiorFurniture", []):
-            t = f["transform"]
+            pivot, yaw = _imported_pose(f, scale)
             it = self.cat.item(f["itemId"])
             iid = f"i{self.next_id}"
             self.next_id += 1
@@ -1054,12 +1111,13 @@ class Session:
                 id=iid,
                 item_id=it["id"],
                 name=it["name"],
-                pivot=[v / 100 for v in t["location"]],
-                yaw=quat_to_yaw(t["rotation"]),
+                pivot=pivot,
+                yaw=yaw,
+                source_item=copy.deepcopy(f),
             )
-            c = (f.get("properties") or {}).get("color")
-            if isinstance(c, str) and len(c) >= 6:
-                self.instances[iid]["color"] = c[:6].upper()
+            color = _layout_color(f)
+            if color:
+                self.instances[iid]["color"] = color
 
     # -------- geometry
     def footprint(self, inst):
@@ -1436,7 +1494,8 @@ class Session:
                 raise DecoError("BAD_INPUT", f"{key} must be alphanumeric/_/- (1..40 characters)")
         if "anchor" in op and op["anchor"] not in ("pivot", "bottom_center"):
             raise DecoError("BAD_INPUT", "anchor must be 'pivot' or 'bottom_center'")
-        for operation, a, b in (("move", "position", "delta"), ("rotate", "yaw_deg", "yaw_delta_deg")):
+        for operation, a, b in (("move", "position", "delta"), ("rotate", "yaw_deg", "yaw_delta_deg"),
+                                ("face", "target_id", "direction_deg")):
             if kind == operation and ((a in op) == (b in op)):
                 raise DecoError("BAD_INPUT", f"{operation} requires exactly one of {a} or {b}")
         if kind in ("face", "place_on") and op.get("instance_id") is not None and op.get("instance_id") == op.get("target_id"):
@@ -1593,10 +1652,14 @@ class Session:
             )
             inst["yaw"] = (ang - it["front_deg"]) % 360
             if it["ptype"] == "wall":
+                if "z" in op:
+                    raise DecoError("BAD_INPUT", "Use height_m for wall items")
                 px, py = ax + ux * along, ay + uy * along
                 z = room.level_z[level] + _num(op.get("height_m", 1.5), "height_m")
                 inst["pivot"] = [px + nx * gap, py + ny * gap, z]
             else:
+                if "height_m" in op:
+                    raise DecoError("BAD_INPUT", "Use z for floor items")
                 fp = self.footprint(dict(inst, pivot=[0, 0, 0]))
                 m = min(x * nx + y * ny for x, y in fp.exterior.coords)
                 c = fp.centroid
@@ -1834,6 +1897,11 @@ class Session:
                 "BAD_INPUT",
                 f"level must be one of {list(self.room.levels)} for a {self.room.house_size}",
             )
+        if region is not None:
+            lo = _vec(region["min"], 2, "region_min")
+            hi = _vec(region["max"], 2, "region_max")
+            if any(a > b for a, b in zip(lo, hi)):
+                raise DecoError("BAD_INPUT", "region_min cannot exceed region_max")
         out = []
         for inst in self.instances.values():
             if instance_ids and inst["id"] not in instance_ids:
@@ -1842,9 +1910,7 @@ class Session:
             b = v["bounds_world"]
             if getattr(self.cat, "scope", "interior") == "interior" and Room.level_of_span(b["min"][2], b["max"][2]) != level:
                 continue
-            if region:
-                lo, hi = region["min"], region["max"]
-                b = v["bounds_world"]
+            if region is not None:
                 if (
                     b["max"][0] < lo[0]
                     or b["min"][0] > hi[0]
@@ -1909,7 +1975,7 @@ class Session:
         if self.seed is None:
             raise DecoError("IO_ERROR", "session has no seed layout (fixtures/metadata)")
         d = copy.deepcopy(self.seed)
-        items = []
+        scale = _layout_scale(d, "interior")
         slots = [f for f in d.get("interiorFixture", []) if f["type"] == "District"]
         if len(slots) != 1:
             raise DecoError("IO_ERROR", "seed requires one District slot")
@@ -1942,22 +2008,7 @@ class Session:
             if len(slot) != 1:
                 raise DecoError("IO_ERROR", f"seed has no unique {level} {ft} slot")
             slot[0].update({"name": sel["name"], "itemId": sel["item_id"], "color": ""})
-        for inst in self.instances.values():
-            a = math.radians(inst["yaw"])
-            items.append(
-                {
-                    "itemId": inst["item_id"],
-                    "name": inst["name"],
-                    "transform": {
-                        "location": [round(v * 100, 2) for v in inst["pivot"]],
-                        "rotation": [0, 0, round(math.sin(a / 2), 6), round(math.cos(a / 2), 6)],
-                        "scale": [1, 1, 1],
-                    },
-                    "properties": ({"color": inst["color"] + "FF"} if inst.get("color") else {}),
-                    "attachments": [],
-                }
-            )
-        d["interiorFurniture"] = items
+        d["interiorFurniture"] = [_export_item(inst, scale) for inst in self.instances.values()]
         return d
 
     def write_layout(self, path):

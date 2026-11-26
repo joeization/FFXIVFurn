@@ -137,6 +137,24 @@ class SessionOperationTests(unittest.TestCase):
         s.apply([dict(op='face', instance_id='c', target_id='t')])
         self.assertAlmostEqual(s.view(s.instances['c'])['facing_deg'], 270.0, 0)
 
+    def test_face_rejects_both_target_and_compass_direction(self):
+        s = session()
+        s.apply([P('Hingan Chair', [0, -3, 0], instance_id='c'),
+                 P('Hingan Sitting Table', [0, -6, 0], instance_id='t')])
+        with self.assertRaises(DecoError) as err:
+            s.apply([dict(op='face', instance_id='c', target_id='t', direction_deg=90)])
+        self.assertEqual(err.exception.issues[0]['code'], 'BAD_INPUT')
+
+    def test_place_along_wall_rejects_height_options_for_wrong_placement_type(self):
+        s = session()
+        for name, option in (('Oriental Wall Scroll', {'z': 3}),
+                             ('Hingan Sideboard', {'height_m': 3})):
+            with self.subTest(name=name):
+                with self.assertRaises(DecoError) as err:
+                    s.apply([dict(op='place_along_wall', name=name,
+                                  wall_id='south1', along_m=12, **option)])
+                self.assertEqual(err.exception.issues[0]['code'], 'BAD_INPUT')
+
     def test_budget_and_unknown(self):
         s = session()
         with self.assertRaises(DecoError) as c:
@@ -159,6 +177,49 @@ class SessionOperationTests(unittest.TestCase):
     def test_search(self):
         rows, _ = catalog().search('tea set', 'text', [], [], 5)
         self.assertTrue(any(('Tea Set' in r['name'] for r in rows)))
+
+    def test_import_and_export_use_interior_scale_and_preserve_item_fields(self):
+        cat = catalog()
+        item = cat.item(name='Hingan Sofa')
+        original = dict(itemId=item['id'], name=item['name'], unknown={'keep': True},
+                        transform=dict(location=[12.5, -125, 0], rotation=[0, 0, 1, 0],
+                                       scale=[1, 1, 1], marker='keep'),
+                        properties={'material': 'keep', 'color': '781a1a80'}, attachments=[])
+        seed_layout = dict(houseSize='Medium', interiorScale=25, exteriorScale=100,
+                           interiorFixture=[{'type': 'District', 'name': 'Shirogane'}],
+                           interiorFurniture=[original], metaData={'unknown': [1]})
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Session('test', cat, room(), tmp, from_layout=seed_layout)
+            self.assertEqual(s.instances['i1']['pivot'], [0.5, -5, 0])
+            self.assertEqual(s.layout_dict(), seed_layout)
+            s.apply([dict(op='move', instance_id='i1', delta=[1, 0, 0]),
+                     dict(op='rotate', instance_id='i1', yaw_deg=90, anchor='pivot')])
+            s = Session('test', cat, room(), tmp)
+            result = read_layout(s.export('plan')['layout']['path'])
+            expected = copy.deepcopy(seed_layout)
+            transform = expected['interiorFurniture'][0]['transform']
+            transform['location'] = [37.5, -125, 0]
+            transform['rotation'] = [0, 0, math.sin(math.pi / 4), math.cos(math.pi / 4)]
+            self.assertEqual(result, expected)
+
+    def test_import_rejects_transforms_and_attachments_the_session_cannot_edit(self):
+        cat = catalog()
+        item = cat.item(name='Hingan Sofa')
+        original = dict(itemId=item['id'], name=item['name'],
+                        transform=dict(location=[0, 0, 0], rotation=[0, 0, 0, 1],
+                                       scale=[1, 1, 1]), attachments=[])
+        for change in (
+            {'transform': dict(original['transform'], scale=[2, 1, 1])},
+            {'transform': dict(original['transform'], rotation=[1, 0, 0, 0])},
+            {'attachments': [original]},
+        ):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                layout = dict(houseSize='Medium', interiorScale=100,
+                              interiorFurniture=[dict(original, **change)])
+                with self.assertRaises(DecoError) as err:
+                    Session('test', cat, room(), tmp, from_layout=layout)
+                self.assertEqual(err.exception.code, 'BAD_INPUT')
+                self.assertFalse((Path(tmp) / 'test' / 'state.json').exists())
 
 class SessionAdvisoryTests(unittest.TestCase):
 

@@ -113,6 +113,14 @@ class LayoutPatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 apply_patch(self.layout(), patch, "a")
 
+    def test_layout_patch_rejects_invalid_scene_scale(self):
+        patch = {"base_layout_sha256": "a", "changes": [{"instance_id": "furniture-0001",
+                                                         "delta_translation_m": [1, 0, 0]}]}
+        for scale in (0, -100, True, float("inf")):
+            layout = dict(self.layout(), interiorScale=scale)
+            with self.subTest(scale=scale), self.assertRaisesRegex(ValueError, "scale"):
+                apply_patch(layout, patch, "a")
+
 
 @unittest.skipUnless(
     (ROOT / "outputs/geometry/fill-result.json").exists(), "Local assets absent"

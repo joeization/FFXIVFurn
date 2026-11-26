@@ -481,8 +481,10 @@ def inspect(
 
     def f():
         s = _boot()
+        if (region_min is None) != (region_max is None):
+            raise DecoError("BAD_INPUT", "region_min and region_max must be supplied together")
         r = s.inspect(
-            {"min": region_min, "max": region_max} if region_min and region_max else None,
+            {"min": region_min, "max": region_max} if region_min is not None else None,
             instance_ids or [],
             level,
         )
@@ -917,8 +919,8 @@ def _render_impl(
             style=s.room.style,
             profile=m.get("exterior_profile") or m.get("interior_profile"),
             image=str(img),
-            width=width,
-            height=height,
+            width=w if crop else width,
+            height=h if crop else height,
             camera=cam,
             cache_hit=cache_hit,
             elapsed_s=round(time.time() - t0, 1),
